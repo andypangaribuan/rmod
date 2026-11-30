@@ -193,12 +193,12 @@ where
                                     let res_reconstructed = tonic::codegen::http::Response::from_parts(res_parts, res_body_box);
                                     Ok(res_reconstructed)
                                 }
-                                Err(err) => Err(err),
+                                Err(err) => match err {},
                             }
                         })
                         .await
                 }
-                Err(err) => Err(err),
+                Err(err) => match err {},
             }
         })
     }
