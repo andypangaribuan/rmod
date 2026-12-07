@@ -27,18 +27,18 @@ impl<T> ArcX<T> {
     }
 
     pub fn set(&self, val: T) {
-        *self.inner.lock().unwrap() = val;
+        *self.inner.lock().unwrap_or_else(|p| p.into_inner()) = val;
     }
 
     pub fn get(&self) -> T
     where
         T: Clone,
     {
-        self.inner.lock().unwrap().clone()
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
-        self.inner.lock().unwrap()
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
@@ -50,7 +50,7 @@ impl<T> Clone for ArcX<T> {
 
 impl<T: std::fmt::Debug> std::fmt::Debug for ArcX<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let lock = self.inner.lock().unwrap();
+        let lock = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         write!(f, "ArcX({:?})", *lock)
     }
 }

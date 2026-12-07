@@ -81,15 +81,31 @@ pub(crate) fn set_db(
         username: write_config.username.clone(),
     };
 
-    let mut store = get_db_store().write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !store.keys.contains(&key.to_string()) {
-        store.keys.push(key.to_string());
+    let old_pools = {
+        let mut store = get_db_store().write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !store.keys.contains(&key.to_string()) {
+            store.keys.push(key.to_string());
+        }
+        let old = store.map.insert(key.to_string(), pools);
+        store.updated_at.insert(key.to_string(), updated_at);
+        store.state.insert(key.to_string(), state.to_string());
+        store.conn_str.insert(key.to_string(), conn_str.to_string());
+        store.conn_info.insert(key.to_string(), conn_info);
+        old
+    };
+
+    if let Some(old) = old_pools
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let old_write = old.write.clone();
+        let old_read = old.read.clone();
+        handle.spawn(async move {
+            old_write.close().await;
+            if let Some(r) = old_read {
+                r.close().await;
+            }
+        });
     }
-    store.map.insert(key.to_string(), pools);
-    store.updated_at.insert(key.to_string(), updated_at);
-    store.state.insert(key.to_string(), state.to_string());
-    store.conn_str.insert(key.to_string(), conn_str.to_string());
-    store.conn_info.insert(key.to_string(), conn_info);
 }
 
 pub fn get_db_conn_info(key: Option<&str>) -> Option<DbConnInfo> {

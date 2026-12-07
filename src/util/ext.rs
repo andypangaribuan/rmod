@@ -25,8 +25,12 @@ pub fn sleep() {
 pub fn healthcheck(port: i16) {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "--healthcheck" {
-        let addr = format!("127.0.0.1:{}", port);
-        let mut stream = std::net::TcpStream::connect(addr).unwrap_or_else(|_| std::process::exit(1));
+        if port <= 0 {
+            std::process::exit(1);
+        }
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port as u16));
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(3)).unwrap_or_else(|_| std::process::exit(1));
         stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap_or_else(|_| std::process::exit(1));
         stream.set_write_timeout(Some(std::time::Duration::from_secs(3))).unwrap_or_else(|_| std::process::exit(1));
 
@@ -34,10 +38,13 @@ pub fn healthcheck(port: i16) {
         let request = "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         stream.write_all(request.as_bytes()).unwrap_or_else(|_| std::process::exit(1));
 
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap_or_else(|_| std::process::exit(1));
+        let mut buf = Vec::with_capacity(1024);
+        stream.take(4096).read_to_end(&mut buf).unwrap_or_else(|_| std::process::exit(1));
+        let response = String::from_utf8_lossy(&buf);
+        let status_line = response.lines().next().unwrap_or("");
+        let is_200 = status_line.starts_with("HTTP/1.") && status_line.split_whitespace().nth(1) == Some("200");
 
-        if response.contains("200 OK") {
+        if is_200 {
             std::process::exit(0);
         } else {
             std::process::exit(1);
@@ -57,7 +64,8 @@ pub async fn grpc_healthcheck(port: i16) {
         let mut channel = None;
         for _ in 0..10 {
             if let Ok(endpoint) = tonic::transport::Endpoint::from_shared(addr.clone()) {
-                let endpoint = endpoint.connect_timeout(std::time::Duration::from_secs(2));
+                let endpoint =
+                    endpoint.connect_timeout(std::time::Duration::from_secs(2)).timeout(std::time::Duration::from_secs(3));
                 if let Ok(ch) = endpoint.connect().await {
                     channel = Some(ch);
                     break;

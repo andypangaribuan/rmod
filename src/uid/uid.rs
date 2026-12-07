@@ -24,7 +24,7 @@ pub fn new_n(len: usize) -> String {
 }
 
 pub fn decode(uid: &str) -> Option<(DateTime<Utc>, String)> {
-    if uid.len() < 10 {
+    if !uid.is_ascii() || uid.len() < 10 {
         return None;
     }
 
@@ -45,18 +45,18 @@ fn encode_to_base62(mut n: u64, length: usize) -> String {
 }
 
 pub(crate) fn encode_timestamp_base62(t: DateTime<Utc>) -> String {
-    let year = t.year();
+    let year = t.year().max(0) as u64;
     let month = t.month();
     let day = t.day();
     let hour = t.hour();
     let minute = t.minute();
     let second = t.second();
-    let micro = t.nanosecond() / 1000;
+    let micro = (t.nanosecond() / 1000).min(999_999);
 
     let m = month - 1;
     let d = day - 1;
 
-    let mut index: u64 = year as u64;
+    let mut index: u64 = year;
     index = index * 12 + m as u64;
     index = index * 31 + d as u64;
     index = index * 24 + hour as u64;
@@ -67,24 +67,17 @@ pub(crate) fn encode_timestamp_base62(t: DateTime<Utc>) -> String {
     encode_to_base62(index, 10)
 }
 
-fn decode_from_base62(s: &str) -> u64 {
+fn decode_from_base62(s: &str) -> Option<u64> {
     let mut n: u64 = 0;
-    let bytes = s.as_bytes();
-    for &ch in bytes {
-        let mut pos: u64 = 0;
-        for j in 0..BASE62 {
-            if BASE62_ALPHABET[j as usize] == ch {
-                pos = j;
-                break;
-            }
-        }
-        n = n * BASE62 + pos;
+    for &ch in s.as_bytes() {
+        let pos = BASE62_ALPHABET.iter().position(|&b| b == ch)? as u64;
+        n = n.checked_mul(BASE62)?.checked_add(pos)?;
     }
-    n
+    Some(n)
 }
 
 pub(crate) fn decode_timestamp_base62(code: &str) -> Option<DateTime<Utc>> {
-    let mut n = decode_from_base62(code);
+    let mut n = decode_from_base62(code)?;
 
     let micro = (n % 1_000_000) as u32;
     n /= 1_000_000;

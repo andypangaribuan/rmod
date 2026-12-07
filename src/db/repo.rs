@@ -65,13 +65,27 @@ where
     }
 
     /// Executes a query using the first initialized database pool (e.g., INSERT, UPDATE, DELETE).
-    pub async fn execute(&self, sql: &str, args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
-        crate::db::execute(sql, args).await
+    pub async fn execute(&self, sql: &str, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        let base_sql = args.opt.as_mut().and_then(|o| o.full_query.take());
+        let raw_sql = base_sql.as_deref().unwrap_or(sql);
+        let final_sql = if let Some(new_table) = args.opt.as_ref().and_then(|o| o.table_name.as_ref()) {
+            super::function::replace_table_name(raw_sql, self.table_name, new_table)
+        } else {
+            raw_sql.to_string()
+        };
+        crate::db::execute(&final_sql, args).await
     }
 
     /// Executes a query on a specific database.
-    pub async fn execute_on(&self, key: &str, sql: &str, args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
-        crate::db::execute_on(key, sql, args).await
+    pub async fn execute_on(&self, key: &str, sql: &str, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        let base_sql = args.opt.as_mut().and_then(|o| o.full_query.take());
+        let raw_sql = base_sql.as_deref().unwrap_or(sql);
+        let final_sql = if let Some(new_table) = args.opt.as_ref().and_then(|o| o.table_name.as_ref()) {
+            super::function::replace_table_name(raw_sql, self.table_name, new_table)
+        } else {
+            raw_sql.to_string()
+        };
+        crate::db::execute_on(key, &final_sql, args).await
     }
 
     /// Executes an UPDATE query using the first initialized database pool.
@@ -90,13 +104,19 @@ where
         crate::db::update_on(key, self.table_name, set, condition, args).await
     }
 
-    pub async fn insert(&self, args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    pub async fn insert(&self, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
         let sql = build_insert_sql(self.table_name, self.columns, args.opt.as_ref());
+        if let Some(opt) = args.opt.as_mut() {
+            opt.full_query = None;
+        }
         crate::db::execute(&sql, args).await
     }
 
-    pub async fn insert_on(&self, key: &str, args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    pub async fn insert_on(&self, key: &str, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
         let sql = build_insert_sql(self.table_name, self.columns, args.opt.as_ref());
+        if let Some(opt) = args.opt.as_mut() {
+            opt.full_query = None;
+        }
         crate::db::execute_on(key, &sql, args).await
     }
 
@@ -115,12 +135,22 @@ where
         crate::db::tx_query::<T>(tx, &sql, args).await
     }
 
-    pub async fn tx_execute(&self, tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
-        crate::db::tx_execute(tx, sql, args).await
+    pub async fn tx_execute(&self, tx: &Tx, sql: &str, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        let base_sql = args.opt.as_mut().and_then(|o| o.full_query.take());
+        let raw_sql = base_sql.as_deref().unwrap_or(sql);
+        let final_sql = if let Some(new_table) = args.opt.as_ref().and_then(|o| o.table_name.as_ref()) {
+            super::function::replace_table_name(raw_sql, self.table_name, new_table)
+        } else {
+            raw_sql.to_string()
+        };
+        crate::db::tx_execute(tx, &final_sql, args).await
     }
 
-    pub async fn tx_insert(&self, tx: &Tx, args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    pub async fn tx_insert(&self, tx: &Tx, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
         let sql = build_insert_sql(self.table_name, self.columns, args.opt.as_ref());
+        if let Some(opt) = args.opt.as_mut() {
+            opt.full_query = None;
+        }
         crate::db::tx_execute(tx, &sql, args).await
     }
 

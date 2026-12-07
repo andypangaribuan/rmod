@@ -10,6 +10,10 @@
 
 use crate::util::env;
 use local_ip_address;
+use std::sync::OnceLock;
+
+static FALLBACK_HOSTNAME: OnceLock<String> = OnceLock::new();
+static FALLBACK_LOCAL_IP: OnceLock<String> = OnceLock::new();
 
 pub fn pod_name() -> String {
     let pod_name = env::string_or("POD_NAME", "");
@@ -23,8 +27,9 @@ pub fn pod_name() -> String {
         return hostname;
     }
 
-    let hostname = hostname::get().expect("");
-    format!("{}", hostname.to_string_lossy())
+    FALLBACK_HOSTNAME
+        .get_or_init(|| hostname::get().map(|h| h.to_string_lossy().into_owned()).unwrap_or_else(|_| "unknown".to_string()))
+        .clone()
 }
 
 pub fn pod_info() -> (String, String) {
@@ -32,7 +37,9 @@ pub fn pod_info() -> (String, String) {
     let node_name = env::string_or("NODE_NAME", "");
 
     if pod_ip.is_empty() {
-        pod_ip = local_ip_address::local_ip().expect("").to_string();
+        pod_ip = FALLBACK_LOCAL_IP
+            .get_or_init(|| local_ip_address::local_ip().map(|ip| ip.to_string()).unwrap_or_else(|_| "127.0.0.1".to_string()))
+            .clone();
     }
 
     (pod_ip, node_name)

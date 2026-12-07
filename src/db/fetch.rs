@@ -73,7 +73,7 @@ where
     let args_opt = debug_args.as_deref();
     super::log_tx_db_exec(tx, sql, args_opt, async move {
         let mut lock = tx.inner.lock().await;
-        let inner_tx = lock.as_mut().expect("Transaction already committed or rolled back");
+        let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
         sqlx::query_as_with(sql, args.build_inner()).fetch_one(&mut **inner_tx).await
     })
     .await
@@ -191,7 +191,7 @@ where
     let args_opt = debug_args.as_deref();
     super::log_tx_db_exec(tx, sql, args_opt, async move {
         let mut lock = tx.inner.lock().await;
-        let inner_tx = lock.as_mut().expect("Transaction already committed or rolled back");
+        let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
         sqlx::query_as_with(sql, args.build_inner()).fetch_optional(&mut **inner_tx).await
     })
     .await
@@ -205,7 +205,7 @@ where
     let args_opt = debug_args.as_deref();
     super::log_tx_db_exec(tx, sql, args_opt, async move {
         let mut lock = tx.inner.lock().await;
-        let inner_tx = lock.as_mut().expect("Transaction already committed or rolled back");
+        let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
         sqlx::query_as_with(sql, args.build_inner()).fetch_all(&mut **inner_tx).await
     })
     .await
@@ -260,7 +260,7 @@ pub async fn tx_count<T>(tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<i64, sql
     let args_opt = debug_args.as_deref();
     super::log_tx_db_exec(tx, sql, args_opt, async move {
         let mut lock = tx.inner.lock().await;
-        let inner_tx = lock.as_mut().expect("Transaction already committed or rolled back");
+        let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
         sqlx::query_scalar_with(sql, args.build_inner()).fetch_one(&mut **inner_tx).await
     })
     .await
@@ -365,7 +365,7 @@ where
     let args_opt = debug_args.as_deref();
     super::log_tx_db_exec(tx, sql, args_opt, async move {
         let mut lock = tx.inner.lock().await;
-        let inner_tx = lock.as_mut().expect("Transaction already committed or rolled back");
+        let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
         sqlx::query_as_with(sql, args.build_inner()).fetch_one(&mut **inner_tx).await
     })
     .await

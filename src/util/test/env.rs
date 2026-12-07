@@ -10,9 +10,13 @@
 
 use super::*;
 use std::env;
+use std::sync::{LazyLock, Mutex};
+
+static ENV_TEST_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[test]
 fn test_env_string() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var("APP_NAME", "my-awesome-app");
     }
@@ -21,6 +25,7 @@ fn test_env_string() {
 
 #[test]
 fn test_env_string_default() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::remove_var("APP_VERSION");
     }
@@ -30,6 +35,7 @@ fn test_env_string_default() {
 #[test]
 #[should_panic(expected = "DATABASE_URL is not set")]
 fn test_env_string_panic() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::remove_var("DATABASE_URL");
     }
@@ -38,6 +44,7 @@ fn test_env_string_panic() {
 
 #[test]
 fn test_env_int() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var("APP_PORT", "8080");
         env::set_var("TIMEOUT", "30");
@@ -50,6 +57,7 @@ fn test_env_int() {
 
 #[test]
 fn test_env_int_default() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::remove_var("RETRY_COUNT");
         env::set_var("MAX_CONNECTIONS", "invalid");
@@ -66,6 +74,7 @@ fn test_env_int_default() {
 #[test]
 #[should_panic(expected = "failed to parse INVALID_INT as requested type")]
 fn test_env_int_panic() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var("INVALID_INT", "not-a-number");
     }
@@ -74,6 +83,7 @@ fn test_env_int_panic() {
 
 #[test]
 fn test_env_fct() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var("APP_PRICE", "123.45");
     }
@@ -83,6 +93,7 @@ fn test_env_fct() {
 
 #[test]
 fn test_env_fct_default() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::remove_var("DEFAULT_PRICE");
         env::set_var("INVALID_PRICE", "not-a-decimal");
@@ -98,6 +109,7 @@ fn test_env_fct_default() {
 
 #[test]
 fn test_env_ls_string() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var("APP_MODULES", "auth,user,order");
     }
@@ -107,6 +119,7 @@ fn test_env_ls_string() {
 
 #[test]
 fn test_env_ls_u16() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var("APP_PORTS", "8080, 8081, 8082");
     }
@@ -116,6 +129,7 @@ fn test_env_ls_u16() {
 
 #[test]
 fn test_env_ls_fct() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var("APP_PRICES", "10.0|20.5|30.9");
     }
@@ -128,6 +142,7 @@ fn test_env_ls_fct() {
 
 #[test]
 fn test_env_bool() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var("DEBUG_MODE", "true");
         env::set_var("FEATURE_ENABLED", "false");
@@ -141,6 +156,7 @@ fn test_env_bool() {
 
 #[test]
 fn test_env_bool_default() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::remove_var("MISSING_BOOL");
         env::set_var("INVALID_BOOL", "not-a-bool");
@@ -153,6 +169,7 @@ fn test_env_bool_default() {
 
 #[test]
 fn test_env_ls_bool() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var("BOOL_LIST", "true,false,true");
     }
@@ -162,6 +179,7 @@ fn test_env_ls_bool() {
 
 #[test]
 fn test_zx_env_fallback() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
     unsafe {
         env::set_var(
             "ZX_ENV",

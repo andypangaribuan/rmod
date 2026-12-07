@@ -12,32 +12,33 @@ use super::DistLock;
 
 impl Drop for DistLock {
     fn drop(&mut self) {
-        if (self.pg_conn.is_some() || self.redis_val.is_some())
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            let conn = self.pg_conn.take();
-            let redis_val = self.redis_val.take();
-            let pg_lock_keys = std::mem::take(&mut self.pg_lock_keys);
-            let key = self.key.clone();
-            let log_ctx = self.log_ctx.take().or_else(crate::clog::get_current_ctx);
+        if self.pg_tx.is_some() || self.redis_val.is_some() {
+            let handle = tokio::runtime::Handle::try_current().ok().or_else(|| self.runtime_handle.clone());
+            if let Some(handle) = handle {
+                let tx = self.pg_tx.take();
+                let redis_val = self.redis_val.take();
+                let pg_lock_keys = std::mem::take(&mut self.pg_lock_keys);
+                let keys = std::mem::take(&mut self.keys);
+                let log_ctx = self.log_ctx.take().or_else(crate::clog::get_current_ctx);
 
-            handle.spawn(async move {
-                let fut = async move {
-                    if let Some(c) = conn {
-                        super::pg_lock::dist_unlock(c, &key, pg_lock_keys).await;
+                handle.spawn(async move {
+                    let fut = async move {
+                        if let Some(t) = tx {
+                            super::pg_lock::dist_unlock(t, &keys, pg_lock_keys).await;
+                        }
+
+                        if let Some(v) = redis_val {
+                            super::redis_lock::dist_unlock(&keys, &v).await;
+                        }
+                    };
+
+                    if let Some(ctx) = log_ctx {
+                        crate::clog::LOG_CTX.scope(std::cell::RefCell::new(ctx), fut).await;
+                    } else {
+                        fut.await;
                     }
-
-                    if let Some(v) = redis_val {
-                        super::redis_lock::dist_unlock(&key, &v).await;
-                    }
-                };
-
-                if let Some(ctx) = log_ctx {
-                    crate::clog::LOG_CTX.scope(std::cell::RefCell::new(ctx), fut).await;
-                } else {
-                    fut.await;
-                }
-            });
+                });
+            }
         }
     }
 }
@@ -49,21 +50,38 @@ impl DistLock {
 
     pub(super) async fn perform_unlock(&mut self) {
         let log_ctx = self.log_ctx.take().or_else(crate::clog::get_current_ctx);
-        let fut = async {
-            if let Some(conn) = self.pg_conn.take() {
-                let key = self.key.clone();
-                let pg_lock_keys = std::mem::take(&mut self.pg_lock_keys);
-                super::pg_lock::dist_unlock(conn, &key, pg_lock_keys).await;
-            }
+        let tx = self.pg_tx.take();
+        let redis_val = self.redis_val.take();
+        let pg_lock_keys = std::mem::take(&mut self.pg_lock_keys);
+        let keys = std::mem::take(&mut self.keys);
 
-            if let Some(val) = self.redis_val.take() {
-                let key = self.key.clone();
-                super::redis_lock::dist_unlock(&key, &val).await;
+        if tx.is_none() && redis_val.is_none() {
+            return;
+        }
+
+        // Spawn onto runtime so even if the caller's unlock().await future is cancelled,
+        // the unlock operation still runs to completion.
+        let handle = tokio::runtime::Handle::try_current().ok().or_else(|| self.runtime_handle.clone());
+        let fut = async move {
+            let inner = async move {
+                if let Some(t) = tx {
+                    super::pg_lock::dist_unlock(t, &keys, pg_lock_keys).await;
+                }
+
+                if let Some(val) = redis_val {
+                    super::redis_lock::dist_unlock(&keys, &val).await;
+                }
+            };
+
+            if let Some(ctx) = log_ctx {
+                crate::clog::LOG_CTX.scope(std::cell::RefCell::new(ctx), inner).await;
+            } else {
+                inner.await;
             }
         };
 
-        if let Some(ctx) = log_ctx {
-            crate::clog::LOG_CTX.scope(std::cell::RefCell::new(ctx), fut).await;
+        if let Some(handle) = handle {
+            let _ = handle.spawn(fut).await;
         } else {
             fut.await;
         }

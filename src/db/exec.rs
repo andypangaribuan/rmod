@@ -106,7 +106,7 @@ pub async fn tx_update<T>(
     let args_opt = debug_args.as_deref();
     super::function::log_tx_db_update(tx, &sql_log, args_opt, async move {
         let mut lock = tx.inner.lock().await;
-        let inner_tx = lock.as_mut().expect("Transaction already committed or rolled back");
+        let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
         sqlx::query_with(&sql, args.build_inner()).execute(&mut **inner_tx).await
     })
     .await
@@ -143,7 +143,7 @@ pub async fn tx_execute<T>(tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<sqlx::
     let args_opt = debug_args.as_deref();
     super::function::log_tx_db_execute(tx, &sql_log, args_opt, async move {
         let mut lock = tx.inner.lock().await;
-        let inner_tx = lock.as_mut().expect("Transaction already committed or rolled back");
+        let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
         sqlx::query_with(&sql_query, args.build_inner()).execute(&mut **inner_tx).await
     })
     .await

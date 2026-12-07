@@ -13,10 +13,17 @@ use dashmap::DashMap;
 use reqwest::{Client, Method, Response, header::HeaderMap};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 use std::time::Duration;
 
 static DOMAIN_TIMEOUTS: LazyLock<DashMap<String, Duration>> = LazyLock::new(DashMap::new);
+static MAX_HTTP_BODY_SIZE: OnceLock<usize> = OnceLock::new();
+
+fn max_http_body_size() -> usize {
+    *MAX_HTTP_BODY_SIZE.get_or_init(|| {
+        std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024)
+    })
+}
 
 static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
@@ -106,17 +113,24 @@ async fn request<T: Serialize>(
     }
     rb = rb.headers(head_map);
 
-    let req_body_str = if let Some(ref b) = body { serde_json::to_string(b).unwrap_or_default() } else { String::new() };
+    let action_name = format!("{}: {}", method.as_str(), url);
+    let clog_config = clog::get_config();
+    let is_excluded = clog_config
+        .map(|c| c.exclusion_routes.iter().any(|r| !r.is_empty() && (url.contains(r) || action_name.contains(r))))
+        .unwrap_or(false);
+    let should_log = !is_excluded && clog_config.is_some();
+
+    let req_body_str = if should_log {
+        if let Some(ref b) = body { serde_json::to_string(b).unwrap_or_default() } else { String::new() }
+    } else {
+        String::new()
+    };
 
     if let Some(b) = body {
         rb = rb.json(&b);
     }
 
-    let action_name = format!("{}: {}", method.as_str(), url);
-    let clog_config = clog::get_config();
-    let is_excluded = clog_config.map(|c| c.exclusion_routes.iter().any(|r| url.contains(r) || action_name.contains(r))).unwrap_or(false);
-
-    if !is_excluded && clog_config.is_some() {
+    if should_log {
         let req_body_val = clog::parse_body_to_json_val(&req_body_str);
         let start_payload_map = serde_json::json!({
             "endpoint": action_name,
@@ -156,79 +170,89 @@ async fn request<T: Serialize>(
 
     let start_time = std::time::Instant::now();
     let res_result = rb.send().await;
-    let duration_ms = start_time.elapsed().as_millis() as i32;
 
     match res_result {
         Ok(res) => {
+            if !should_log {
+                return Ok(res);
+            }
+
             let status_code = res.status().as_u16() as i32;
             let http_res = http::Response::from(res);
-            let (parts, body) = http_res.into_parts();
+            let (mut parts, body) = http_res.into_parts();
 
-            let limit = std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024);
+            let limit = max_http_body_size();
 
             let axum_body = axum::body::Body::new(body);
-            let res_bytes = axum::body::to_bytes(axum_body, limit).await.unwrap_or_default();
-
-            if !is_excluded && clog_config.is_some() {
-                let req_body_val = clog::parse_body_to_json_val(&req_body_str);
-                let res_body_lossy = String::from_utf8_lossy(&res_bytes);
-                let res_body_val = clog::parse_body_to_json_val(&res_body_lossy);
-
-                let mut payload_map = serde_json::json!({
-                    "endpoint": action_name,
-                    "url": url,
-                    "method": method.as_str(),
-                    "request_body": req_body_val,
-                    "response_body": res_body_val,
-                });
-
-                if status_code >= 400 {
-                    let bt = std::backtrace::Backtrace::force_capture();
-                    let bt_str = format!("{}", bt);
-                    let clean_st = clog::clean_stacktrace(&bt_str);
-                    if !clean_st.trim().is_empty() {
-                        payload_map["stacktrace"] = serde_json::Value::String(clean_st);
-                    }
+            let res_bytes = match axum::body::to_bytes(axum_body, limit).await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!("Failed to buffer HTTP response body for '{}': {}", action_name, e);
+                    parts.headers.remove(http::header::CONTENT_LENGTH);
+                    bytes::Bytes::new()
                 }
+            };
+            let duration_ms = i32::try_from(start_time.elapsed().as_millis()).unwrap_or(i32::MAX);
 
-                let (pod_ip, node_name) = clog::pod_info();
-                let info_map = serde_json::json!({
-                    "pod_ip": pod_ip,
-                    "node_name": node_name,
-                });
+            let req_body_val = clog::parse_body_to_json_val(&req_body_str);
+            let res_body_lossy = String::from_utf8_lossy(&res_bytes);
+            let res_body_val = clog::parse_body_to_json_val(&res_body_lossy);
 
-                let payload_json = payload_map.to_string();
-                let current_user_uid = clog::get_current_ctx().and_then(|c| c.user_uid).unwrap_or_default();
-                let current_partner_uid = clog::get_current_ctx().and_then(|c| c.partner_uid).unwrap_or_default();
-                let now_us = crate::time::now_us();
+            let mut payload_map = serde_json::json!({
+                "endpoint": action_name,
+                "url": url,
+                "method": method.as_str(),
+                "request_body": req_body_val,
+                "response_body": res_body_val,
+            });
 
-                clog::push_log(clog::LogEntry {
-                    uid: crate::uid::new(),
-                    timestamp_unix_us: now_us,
-                    env_name,
-                    service_name,
-                    trace_id,
-                    parent_uid: endpoint_uid,
-                    user_uid: current_user_uid,
-                    partner_uid: current_partner_uid,
-                    log_type: "HTTP_CALL_FINISH".to_string(),
-                    action_name: action_name.clone(),
-                    duration_ms,
-                    status_code,
-                    payload_json,
-                    pod_name: clog::pod_name(),
-                    info_json: info_map.to_string(),
-                });
+            if status_code >= 400 {
+                let bt = std::backtrace::Backtrace::force_capture();
+                let bt_str = format!("{}", bt);
+                let clean_st = clog::clean_stacktrace(&bt_str);
+                if !clean_st.trim().is_empty() {
+                    payload_map["stacktrace"] = serde_json::Value::String(clean_st);
+                }
             }
+
+            let (pod_ip, node_name) = clog::pod_info();
+            let info_map = serde_json::json!({
+                "pod_ip": pod_ip,
+                "node_name": node_name,
+            });
+
+            let payload_json = payload_map.to_string();
+            let current_user_uid = clog::get_current_ctx().and_then(|c| c.user_uid).unwrap_or_default();
+            let current_partner_uid = clog::get_current_ctx().and_then(|c| c.partner_uid).unwrap_or_default();
+            let now_us = crate::time::now_us();
+
+            clog::push_log(clog::LogEntry {
+                uid: crate::uid::new(),
+                timestamp_unix_us: now_us,
+                env_name,
+                service_name,
+                trace_id,
+                parent_uid: endpoint_uid,
+                user_uid: current_user_uid,
+                partner_uid: current_partner_uid,
+                log_type: "HTTP_CALL_FINISH".to_string(),
+                action_name: action_name.clone(),
+                duration_ms,
+                status_code,
+                payload_json,
+                pod_name: clog::pod_name(),
+                info_json: info_map.to_string(),
+            });
 
             let reconstructed_http_res = http::Response::from_parts(parts, reqwest::Body::from(res_bytes));
             let reconstructed_res = Response::from(reconstructed_http_res);
             Ok(reconstructed_res)
         }
         Err(err) => {
+            let duration_ms = i32::try_from(start_time.elapsed().as_millis()).unwrap_or(i32::MAX);
             let status_code = err.status().map(|s| s.as_u16() as i32).unwrap_or(500);
 
-            if !is_excluded && clog_config.is_some() {
+            if should_log {
                 let req_body_val = clog::parse_body_to_json_val(&req_body_str);
 
                 let bt = std::backtrace::Backtrace::force_capture();

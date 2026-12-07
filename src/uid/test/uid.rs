@@ -115,4 +115,11 @@ fn test_decode_invalid_date() {
     let res = decode(&(junk.to_string() + "1234567890"));
     // We just want to ensure it doesn't panic.
     assert!(res.is_none() || res.is_some());
+
+    // Multi-byte UTF-8 straddling byte 10 must return None without panicking
+    assert_eq!(decode("🔥1234567890"), None);
+    assert_eq!(decode("aaaaaaaaaé"), None);
+
+    // Invalid Base62 characters must be rejected
+    assert_eq!(decode("!!!!!!!!!!1234567890"), None);
 }

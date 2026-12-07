@@ -191,3 +191,22 @@ async fn test_future_burst() {
     values.sort();
     assert_eq!(values, vec!["A", "B", "C", "D", "E"]);
 }
+
+#[tokio::test]
+async fn test_future_burst_drains_remaining_after_panic() {
+    let data = vec![0usize, 1, 2, 3, 4];
+    let results = future_burst(data, 5, |idx, val| async move {
+        if idx == 0 {
+            panic!("boom");
+        }
+        sleep(Duration::from_millis(30)).await;
+        val * 10
+    })
+    .await;
+
+    // All 4 non-panicking tasks must complete instead of being aborted when task 0 panics
+    assert_eq!(results.len(), 4);
+    let mut vals: Vec<usize> = results.into_iter().map(|(_, v)| v).collect();
+    vals.sort();
+    assert_eq!(vals, vec![10, 20, 30, 40]);
+}

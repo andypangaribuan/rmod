@@ -26,6 +26,17 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex, OnceLock};
 
 static MAX_BODY_SIZE: OnceLock<usize> = OnceLock::new();
+static HOSTNAME: OnceLock<String> = OnceLock::new();
+
+fn max_body_size() -> usize {
+    *MAX_BODY_SIZE.get_or_init(|| {
+        std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024)
+    })
+}
+
+fn cached_hostname() -> &'static str {
+    HOSTNAME.get_or_init(|| whoami::fallible::hostname().unwrap_or_else(|_| "unknown".to_string()))
+}
 
 pub type FuseResult = Result<(StatusCode, Arc<dyn Any + Send + Sync>), (StatusCode, Arc<dyn Any + Send + Sync>)>;
 pub type FuseHandler = for<'a> fn(&'a mut FuseRContext) -> BoxFuture<'a, FuseResult>;
@@ -149,14 +160,21 @@ impl Fuse {
 
             let precondition = Arc::new(precondition.clone());
 
-            let limit = *MAX_BODY_SIZE.get_or_init(|| {
-                std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024)
-            });
+            let limit = max_body_size();
 
             let path_for_closure = path.clone();
             let handler_fn = move |req: Request<Body>| async move {
                 let (parts, body) = req.into_parts();
-                let bytes = axum::body::to_bytes(body, limit).await.unwrap_or_default();
+                let bytes = match axum::body::to_bytes(body, limit).await {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let is_limit_err = std::error::Error::source(&err)
+                            .and_then(|s| s.downcast_ref::<http_body_util::LengthLimitError>())
+                            .is_some();
+                        let status = if is_limit_err { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST };
+                        return status.into_response();
+                    }
+                };
 
                 let trace_id =
                     parts.headers.get("x-trace-id").and_then(|v| v.to_str().ok()).map(|s| s.to_string()).unwrap_or_else(crate::uid::new);
@@ -170,7 +188,7 @@ impl Fuse {
                 let env_name = clog_config.map(|c| c.environment.clone()).unwrap_or_default();
                 let path_clone = path_for_closure.clone();
                 let is_excluded = clog_config
-                    .map(|c| c.exclusion_routes.iter().any(|r| path_clone.starts_with(r) || endpoint_key.contains(r)))
+                    .map(|c| c.exclusion_routes.iter().any(|r| !r.is_empty() && (path_clone.starts_with(r) || endpoint_key.contains(r))))
                     .unwrap_or(false);
 
                 let query_params = parts.uri.query().unwrap_or_default().to_string();
@@ -199,7 +217,23 @@ impl Fuse {
                 if !is_excluded && clog_config.is_some() {
                     let req_body_str = String::from_utf8_lossy(&bytes);
                     let req_body_val = clog::parse_body_to_json_val(&req_body_str);
-                    let hostname = whoami::fallible::hostname().unwrap_or_else(|_| "unknown".to_string());
+                    let hostname = cached_hostname();
+
+                    let mut headers_map = serde_json::Map::new();
+                    for (name, val) in parts.headers.iter() {
+                        let key = name.as_str().to_string();
+                        let value = serde_json::Value::String(String::from_utf8_lossy(val.as_bytes()).into_owned());
+                        match headers_map.get_mut(&key) {
+                            Some(serde_json::Value::Array(arr)) => arr.push(value),
+                            Some(existing) => {
+                                let prev = existing.take();
+                                *existing = serde_json::Value::Array(vec![prev, value]);
+                            }
+                            None => {
+                                headers_map.insert(key, value);
+                            }
+                        }
+                    }
 
                     let payload_map = serde_json::json!({
                         "endpoint": endpoint_key,
@@ -209,6 +243,7 @@ impl Fuse {
                         "client_ip": client_ip,
                         "user_agent": user_agent,
                         "hostname": hostname,
+                        "headers": serde_json::Value::Object(headers_map),
                         "request_body": req_body_val,
                     });
 
@@ -219,8 +254,10 @@ impl Fuse {
                     });
 
                     let start_now_us = crate::time::now_us();
-                    let current_user_uid = clog::get_current_ctx().and_then(|c| c.user_uid).unwrap_or_default();
-                    let current_partner_uid = clog::get_current_ctx().and_then(|c| c.partner_uid).unwrap_or_default();
+                    let current_user_uid =
+                        log_ctx.user_uid.clone().or_else(|| clog::get_current_ctx().and_then(|c| c.user_uid)).unwrap_or_default();
+                    let current_partner_uid =
+                        log_ctx.partner_uid.clone().or_else(|| clog::get_current_ctx().and_then(|c| c.partner_uid)).unwrap_or_default();
 
                     clog::push_log(clog::LogEntry {
                         uid: endpoint_uid.clone(),
@@ -249,67 +286,74 @@ impl Fuse {
                     .scope(std::cell::RefCell::new(log_ctx), async move {
                         let response = ctx.res_handle(precondition, defer, handlers, endpoint_key).await;
 
-                        let (res_parts, res_body) = response.into_parts();
-                        let limit =
-                            std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024);
-                        let res_bytes = axum::body::to_bytes(res_body, limit).await.unwrap_or_default();
+                        if is_excluded || clog_config.is_none() {
+                            return response;
+                        }
 
-                        if !is_excluded && clog_config.is_some() {
-                            let duration_ms = start_time.elapsed().as_millis() as i32;
-                            let status_code = res_parts.status.as_u16() as i32;
+                        let (mut res_parts, res_body) = response.into_parts();
+                        let res_bytes = match axum::body::to_bytes(res_body, limit).await {
+                            Ok(b) => b,
+                            Err(err) => {
+                                tracing::warn!("Failed to buffer response body for '{}': {}", endpoint_key, err);
+                                res_parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+                                axum::body::Bytes::new()
+                            }
+                        };
 
-                            let res_body_str = String::from_utf8_lossy(&res_bytes);
-                            let res_body_val = crate::clog::parse_body_to_json_val(&res_body_str);
+                        let duration_ms = i32::try_from(start_time.elapsed().as_millis()).unwrap_or(i32::MAX);
+                        let status_code = res_parts.status.as_u16() as i32;
 
-                            let mut payload_map = serde_json::json!({
-                                "endpoint": endpoint_key,
-                                "path": path_clone,
-                                "response_body": res_body_val,
-                            });
+                        let res_body_str = String::from_utf8_lossy(&res_bytes);
+                        let res_body_val = crate::clog::parse_body_to_json_val(&res_body_str);
 
-                            if status_code >= 400 {
-                                if let Some(loc) = ctx.res_location {
-                                    payload_map["location"] = serde_json::Value::String(format!("{}:{}", loc.file(), loc.line()));
-                                }
+                        let mut payload_map = serde_json::json!({
+                            "endpoint": endpoint_key,
+                            "path": path_clone,
+                            "response_body": res_body_val,
+                        });
 
-                                if let Some(ref bt) = ctx.res_backtrace {
-                                    let bt_str = format!("{}", bt);
-                                    let clean_st = clog::clean_stacktrace(&bt_str);
-                                    if !clean_st.trim().is_empty() {
-                                        payload_map["stacktrace"] = serde_json::Value::String(clean_st);
-                                    }
-                                }
+                        if status_code >= 400 {
+                            if let Some(loc) = ctx.res_location {
+                                payload_map["location"] = serde_json::Value::String(format!("{}:{}", loc.file(), loc.line()));
                             }
 
-                            let payload_json = payload_map.to_string();
-                            let current_user_uid = crate::clog::get_current_ctx().and_then(|c| c.user_uid).unwrap_or_default();
-                            let current_partner_uid = crate::clog::get_current_ctx().and_then(|c| c.partner_uid).unwrap_or_default();
-                            let finish_now_us = crate::time::now_us();
-
-                            let (pod_ip, node_name) = clog::pod_info();
-                            let info_map = serde_json::json!({
-                                "pod_ip": pod_ip,
-                                "node_name": node_name,
-                            });
-
-                            crate::clog::push_log(crate::clog::LogEntry {
-                                uid: crate::uid::new(),
-                                timestamp_unix_us: finish_now_us,
-                                env_name,
-                                service_name,
-                                trace_id,
-                                parent_uid: endpoint_uid,
-                                user_uid: current_user_uid,
-                                partner_uid: current_partner_uid,
-                                log_type: "API_RESPONSE".to_string(),
-                                action_name: endpoint_key.to_string(),
-                                duration_ms,
-                                status_code,
-                                payload_json,
-                                pod_name: clog::pod_name(),
-                                info_json: info_map.to_string(),
-                            });
+                            if let Some(ref bt) = ctx.res_backtrace {
+                                let bt_str = format!("{}", bt);
+                                let clean_st = clog::clean_stacktrace(&bt_str);
+                                if !clean_st.trim().is_empty() {
+                                    payload_map["stacktrace"] = serde_json::Value::String(clean_st);
+                                }
+                            }
                         }
+
+                        let payload_json = payload_map.to_string();
+                        let current_user_uid = crate::clog::get_current_ctx().and_then(|c| c.user_uid).unwrap_or_default();
+                        let current_partner_uid = crate::clog::get_current_ctx().and_then(|c| c.partner_uid).unwrap_or_default();
+                        let finish_now_us = crate::time::now_us();
+
+                        let (pod_ip, node_name) = clog::pod_info();
+                        let info_map = serde_json::json!({
+                            "pod_ip": pod_ip,
+                            "node_name": node_name,
+                        });
+
+                        crate::clog::push_log(crate::clog::LogEntry {
+                            uid: crate::uid::new(),
+                            timestamp_unix_us: finish_now_us,
+                            env_name,
+                            service_name,
+                            trace_id,
+                            parent_uid: endpoint_uid,
+                            user_uid: current_user_uid,
+                            partner_uid: current_partner_uid,
+                            log_type: "API_RESPONSE".to_string(),
+                            action_name: endpoint_key.to_string(),
+                            duration_ms,
+                            status_code,
+                            payload_json,
+                            pod_name: clog::pod_name(),
+                            info_json: info_map.to_string(),
+                        });
 
                         axum::response::Response::from_parts(res_parts, Body::from(res_bytes))
                     })
@@ -645,13 +689,20 @@ impl FuseRContext {
 
     pub fn query(&self) -> HashMap<String, String> {
         let mut map = HashMap::new();
-        if let Some(query) = self.req.uri().query() {
+        if let Some(query) = self.req.uri().query()
+            && !query.is_empty()
+        {
             for pair in query.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
                 let mut kv = pair.splitn(2, '=');
                 if let Some(k) = kv.next() {
                     let v = kv.next().unwrap_or("");
-                    let k = percent_decode_str(k).decode_utf8_lossy().to_string();
-                    let v = percent_decode_str(v).decode_utf8_lossy().to_string();
+                    let k = k.replace('+', " ");
+                    let v = v.replace('+', " ");
+                    let k = percent_decode_str(&k).decode_utf8_lossy().to_string();
+                    let v = percent_decode_str(&v).decode_utf8_lossy().to_string();
                     map.insert(k, v);
                 }
             }
@@ -660,12 +711,12 @@ impl FuseRContext {
     }
 
     pub fn set<T: Send + Sync + 'static>(&self, key: &str, value: T) {
-        let mut data = self.data.lock().unwrap();
+        let mut data = self.data.lock().unwrap_or_else(|p| p.into_inner());
         data.insert(key.to_string(), Arc::new(value));
     }
 
     pub fn get<T: Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
-        let data = self.data.lock().unwrap();
+        let data = self.data.lock().unwrap_or_else(|p| p.into_inner());
         data.get(key)?.clone().downcast::<T>().ok()
     }
 
@@ -683,7 +734,9 @@ impl FuseRContext {
 
         if self.res_location.is_none() || (is_new_err && !was_prev_err) {
             self.res_location = Some(location);
-            self.res_backtrace = Some(Arc::new(Backtrace::force_capture()));
+            if is_new_err {
+                self.res_backtrace = Some(Arc::new(Backtrace::force_capture()));
+            }
         }
         self.res_status = Some(status);
     }

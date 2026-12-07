@@ -126,3 +126,34 @@ fn test_string_var() {
     let v2 = fct!(s2);
     assert_eq!(v2, fct!(4.56));
 }
+
+#[test]
+fn test_float_and_int128_edge_cases() {
+    // NaN / Infinity / out-of-range floats must NEVER coerce to 0 in comparisons
+    assert_ne!(fct!(0), f64::NAN);
+    assert_ne!(f64::NAN, fct!(0));
+    assert_ne!(fct!(0), f64::INFINITY);
+    assert_ne!(fct!(0), f64::NEG_INFINITY);
+    assert_ne!(fct!(0), 1e30_f64);
+
+    assert!(fct!(100).partial_cmp(&f64::NAN).is_none());
+    assert!(f64::NAN.partial_cmp(&fct!(100)).is_none());
+    assert!(fct!(100) < f64::INFINITY);
+    assert!(f64::INFINITY > fct!(100));
+    assert!(fct!(100) > f64::NEG_INFINITY);
+    assert!(fct!(100) < 1e30_f64);
+    assert!(fct!(0) < 1e-30_f64);
+
+    // Out-of-range i128 / u128 comparisons must not panic
+    assert_ne!(fct!(10), u128::MAX);
+    assert!(fct!(10) < u128::MAX);
+    assert!(u128::MAX > fct!(10));
+    assert_ne!(fct!(10), i128::MAX);
+    assert!(fct!(10) < i128::MAX);
+    assert!(fct!(10) > i128::MIN);
+    assert!(i128::MIN < fct!(10));
+
+    // Negative literal in fct! macro
+    assert_eq!(fct!(-1.5), fct!("-1.5"));
+    assert_eq!(fct!(-10), fct!("-10"));
+}

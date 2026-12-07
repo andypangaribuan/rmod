@@ -62,8 +62,8 @@ async fn create_db_pool(config: &DbConfig) -> Result<Pool<Postgres>, sqlx::Error
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections)
         .min_connections(config.min_connections)
-        .acquire_timeout(Duration::from_secs(config.acquire_timeout.unwrap_or(30) as u64))
-        .idle_timeout(Duration::from_secs(config.idle_timeout.unwrap_or(10) as u64))
+        .acquire_timeout(Duration::from_secs(config.acquire_timeout.unwrap_or(30).max(0) as u64))
+        .idle_timeout(Duration::from_secs(config.idle_timeout.unwrap_or(10).max(0) as u64))
         .connect_with(connect_options)
         .await?;
 

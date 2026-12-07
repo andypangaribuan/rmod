@@ -34,8 +34,9 @@ where
     pub async fn join_all(&mut self) -> Vec<(K, V)> {
         let mut results = Vec::new();
         while let Some(res) = self.join_set.join_next().await {
-            if let Ok(val) = res {
-                results.push(val);
+            match res {
+                Ok(val) => results.push(val),
+                Err(e) => tracing::error!("FuturePool task failed: {}", e),
             }
         }
         results
@@ -43,8 +44,9 @@ where
 
     pub async fn join_next(&mut self) -> Option<(K, V)> {
         while let Some(res) = self.join_set.join_next().await {
-            if let Ok(val) = res {
-                return Some(val);
+            match res {
+                Ok(val) => return Some(val),
+                Err(e) => tracing::error!("FuturePool task failed: {}", e),
             }
         }
         None
@@ -83,8 +85,11 @@ where
 
     for (idx, item) in data.into_iter().enumerate() {
         while join_set.len() >= max_parallel {
-            if let Some(Ok(val)) = join_set.join_next().await {
-                results.push(val);
+            if let Some(res) = join_set.join_next().await {
+                match res {
+                    Ok(val) => results.push(val),
+                    Err(e) => tracing::error!("future_burst task failed: {}", e),
+                }
             }
         }
 
@@ -95,8 +100,11 @@ where
         });
     }
 
-    while let Some(Ok(val)) = join_set.join_next().await {
-        results.push(val);
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(val) => results.push(val),
+            Err(e) => tracing::error!("future_burst task failed: {}", e),
+        }
     }
 
     results

@@ -243,7 +243,7 @@ impl<T> PgArg<T> for PgArgs<T> {
         }
 
         if let Some(opt) = self.take_opt() {
-            args.set_opt(Some(opt));
+            opt.add_to(args);
         }
     }
 }

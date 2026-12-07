@@ -25,7 +25,13 @@ impl<F: FnOnce()> Defer<F> {
 impl<F: FnOnce()> Drop for Defer<F> {
     fn drop(&mut self) {
         if let Some(f) = self.f.take() {
-            f();
+            if std::thread::panicking() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                    tracing::error!("Deferred cleanup closure panicked while already unwinding");
+                }
+            } else {
+                f();
+            }
         }
     }
 }

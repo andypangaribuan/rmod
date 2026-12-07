@@ -28,12 +28,12 @@ pub fn opt() -> LockOptions {
 
 impl LockOptions {
     pub fn ttl<T: crate::time::ToDuration>(mut self, duration: T) -> Self {
-        self.ttl_ms = Some(duration.to_duration().as_millis() as i64);
+        self.ttl_ms = Some(i64::try_from(duration.to_duration().as_millis()).unwrap_or(i64::MAX));
         self
     }
 
     pub fn wait<T: crate::time::ToDuration>(mut self, duration: T) -> Self {
-        self.wait_ms = Some(duration.to_duration().as_millis() as i64);
+        self.wait_ms = Some(i64::try_from(duration.to_duration().as_millis()).unwrap_or(i64::MAX));
         self
     }
 }
@@ -45,35 +45,55 @@ pub async fn dist(key: &str, opt: Option<LockOptions>) -> Result<DistLock, Strin
         None => (None, None),
     };
     let log_ctx = crate::clog::get_current_ctx();
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
 
     match t {
         DistLockType::Pg => {
-            let (conn, lock_keys) = super::pg_lock::dist_lock(key, wait_ms).await?;
-            Ok(DistLock { key: key.to_string(), pg_conn: Some(conn), pg_lock_keys: lock_keys, redis_val: None, log_ctx })
+            let (tx, lock_keys) = super::pg_lock::dist_lock(key, wait_ms).await?;
+            Ok(DistLock {
+                keys: vec![key.to_string()],
+                pg_tx: Some(tx),
+                pg_lock_keys: lock_keys,
+                redis_val: None,
+                log_ctx,
+                runtime_handle,
+            })
         }
         DistLockType::Redis => {
             let val = super::redis_lock::dist_lock(key, ttl_ms, wait_ms).await?;
-            Ok(DistLock { key: key.to_string(), pg_conn: None, pg_lock_keys: vec![], redis_val: Some(val), log_ctx })
+            Ok(DistLock {
+                keys: vec![key.to_string()],
+                pg_tx: None,
+                pg_lock_keys: vec![],
+                redis_val: Some(val),
+                log_ctx,
+                runtime_handle,
+            })
         }
     }
 }
 
 pub async fn dist_many(keys: Vec<&str>, opt: Option<LockOptions>) -> Result<DistLock, String> {
+    if keys.is_empty() {
+        return Err("Distribution lock keys cannot be empty".to_string());
+    }
     let t = LOCK_TYPE.get().ok_or("Distribution lock not initialized")?;
     let (ttl_ms, wait_ms) = match opt {
         Some(o) => (o.ttl_ms, o.wait_ms),
         None => (None, None),
     };
     let log_ctx = crate::clog::get_current_ctx();
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
+    let owned_keys: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
 
     match t {
         DistLockType::Pg => {
-            let (conn, lock_keys) = super::pg_lock::dist_lock_many(keys.clone(), wait_ms).await?;
-            Ok(DistLock { key: keys.join(","), pg_conn: Some(conn), pg_lock_keys: lock_keys, redis_val: None, log_ctx })
+            let (tx, lock_keys) = super::pg_lock::dist_lock_many(keys, wait_ms).await?;
+            Ok(DistLock { keys: owned_keys, pg_tx: Some(tx), pg_lock_keys: lock_keys, redis_val: None, log_ctx, runtime_handle })
         }
         DistLockType::Redis => {
-            let val = super::redis_lock::dist_lock_many(keys.clone(), ttl_ms, wait_ms).await?;
-            Ok(DistLock { key: keys.join(","), pg_conn: None, pg_lock_keys: vec![], redis_val: Some(val), log_ctx })
+            let val = super::redis_lock::dist_lock_many(keys, ttl_ms, wait_ms).await?;
+            Ok(DistLock { keys: owned_keys, pg_tx: None, pg_lock_keys: vec![], redis_val: Some(val), log_ctx, runtime_handle })
         }
     }
 }

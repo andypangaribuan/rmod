@@ -9,51 +9,115 @@
  */
 
 use crate::config::RedisLockConfig;
-use std::{sync::OnceLock, time::Duration};
+use redis::IntoConnectionInfo;
+use std::{
+    sync::{LazyLock, OnceLock},
+    time::Duration,
+};
+use tokio::sync::RwLock;
 
 static REDIS_CLIENT: OnceLock<redis::Client> = OnceLock::new();
+static REDIS_CONN: LazyLock<RwLock<Option<redis::aio::MultiplexedConnection>>> = LazyLock::new(|| RwLock::new(None));
 static LOCK_TTL: OnceLock<i64> = OnceLock::new();
 
-pub(crate) async fn initialize_dist_lock(config: &RedisLockConfig) -> Result<(), String> {
-    let auth = if let Some(pass) = &config.password {
-        if let Some(user) = &config.username { format!("{}:{}@", user, pass) } else { format!(":{}@", pass) }
-    } else {
-        "".to_string()
-    };
+const UNLOCK_LUA: &str = r#"
+if redis.call("get",KEYS[1]) == ARGV[1] then
+    return redis.call("del",KEYS[1])
+else
+    return 0
+end
+"#;
 
-    let url = format!("redis://{}{}:{}/{}", auth, config.host, config.port, config.database);
-    let client = redis::Client::open(url).map_err(|e| e.to_string())?;
-    REDIS_CLIENT.set(client).map_err(|_| "Redis Client already initialized".to_string())?;
-    LOCK_TTL.set(config.ttl.unwrap_or(30000)).ok();
-    super::LOCK_TYPE.set(super::DistLockType::Redis).ok();
+async fn get_connection(client: &redis::Client) -> Result<redis::aio::MultiplexedConnection, redis::RedisError> {
+    if let Some(conn) = REDIS_CONN.read().await.clone() {
+        return Ok(conn);
+    }
+    let mut guard = REDIS_CONN.write().await;
+    if let Some(conn) = guard.clone() {
+        return Ok(conn);
+    }
+    let conn = client.get_multiplexed_async_connection().await?;
+    *guard = Some(conn.clone());
+    Ok(conn)
+}
+
+async fn invalidate_connection() {
+    let mut guard = REDIS_CONN.write().await;
+    *guard = None;
+}
+
+pub(crate) async fn initialize_dist_lock(config: &RedisLockConfig) -> Result<(), String> {
+    if super::LOCK_TYPE.get().is_some() || REDIS_CLIENT.get().is_some() {
+        return Err("Distribution lock already initialized".to_string());
+    }
+
+    let ttl = config.ttl.unwrap_or(30000);
+    if ttl <= 0 {
+        return Err("Redis lock TTL must be greater than 0".to_string());
+    }
+    if config.database < 0 {
+        return Err("Redis database index cannot be negative".to_string());
+    }
+
+    let mut redis_settings = redis::RedisConnectionInfo::default().set_db(config.database);
+    if let Some(user) = &config.username {
+        redis_settings = redis_settings.set_username(user);
+    }
+    if let Some(pass) = &config.password {
+        redis_settings = redis_settings.set_password(pass);
+    }
+
+    let conn_info = redis::ConnectionAddr::Tcp(config.host.clone(), config.port)
+        .into_connection_info()
+        .map_err(|e| e.to_string())?
+        .set_redis_settings(redis_settings);
+
+    let client = redis::Client::open(conn_info).map_err(|e| e.to_string())?;
+    if super::LOCK_TYPE.set(super::DistLockType::Redis).is_err() {
+        return Err("Distribution lock already initialized".to_string());
+    }
+    if REDIS_CLIENT.set(client).is_err() {
+        return Err("Redis Client already initialized".to_string());
+    }
+    LOCK_TTL.set(ttl).ok();
     Ok(())
 }
 
+fn log_redis_lock_err(action_name: &str, keys: &[&str], ttl: i64, opt_wait_ms: Option<i64>, start_lock_time: std::time::Instant, err_msg: &str) {
+    if crate::clog::get_config().is_none() {
+        return;
+    }
+    let duration_ms = i32::try_from(start_lock_time.elapsed().as_millis()).unwrap_or(i32::MAX);
+    let bt = std::backtrace::Backtrace::force_capture();
+    let bt_str = format!("{}", bt);
+    let mut payload_map = serde_json::json!({
+        "keys": keys,
+        "action": "LOCK",
+        "ttl": ttl,
+        "wait_ms": opt_wait_ms,
+        "error": err_msg,
+    });
+    let clean_st = crate::clog::clean_stacktrace(&bt_str);
+    if !clean_st.trim().is_empty() {
+        payload_map["stacktrace"] = serde_json::Value::String(clean_st);
+    }
+    crate::clog::log_dist_lock_redis_lock(action_name, duration_ms, 500, payload_map.to_string());
+}
+
 pub(super) async fn dist_lock(key: &str, opt_ttl: Option<i64>, opt_wait_ms: Option<i64>) -> Result<String, String> {
-    let client = REDIS_CLIENT.get().expect("Redis lock client not initialized");
+    let client = REDIS_CLIENT.get().ok_or_else(|| "Redis lock client not initialized".to_string())?;
     let ttl = opt_ttl.unwrap_or_else(|| *LOCK_TTL.get().unwrap_or(&30000));
-    let wait_ms = opt_wait_ms.unwrap_or(30000) as u64;
+    if ttl <= 0 {
+        return Err("Redis lock TTL must be greater than 0".to_string());
+    }
+    let wait_ms = opt_wait_ms.unwrap_or(30000).max(0) as u64;
 
     let start_lock_time = std::time::Instant::now();
-    let mut conn: redis::aio::MultiplexedConnection = match client.get_multiplexed_async_connection().await {
+    let mut conn = match get_connection(client).await {
         Ok(c) => c,
         Err(e) => {
-            let duration_ms = start_lock_time.elapsed().as_millis() as i32;
             let err_msg = e.to_string();
-            let bt = std::backtrace::Backtrace::force_capture();
-            let bt_str = format!("{}", bt);
-            let mut payload_map = serde_json::json!({
-                "key": key,
-                "action": "LOCK",
-                "ttl": ttl,
-                "wait_ms": opt_wait_ms,
-                "error": err_msg,
-            });
-            let clean_st = crate::clog::clean_stacktrace(&bt_str);
-            if !clean_st.trim().is_empty() {
-                payload_map["stacktrace"] = serde_json::Value::String(clean_st);
-            }
-            crate::clog::log_dist_lock_redis_lock(key, duration_ms, 500, payload_map.to_string());
+            log_redis_lock_err(key, &[key], ttl, opt_wait_ms, start_lock_time, &err_msg);
             return Err(err_msg);
         }
     };
@@ -61,44 +125,40 @@ pub(super) async fn dist_lock(key: &str, opt_ttl: Option<i64>, opt_wait_ms: Opti
     let val = crate::uid::new();
 
     let start = std::time::Instant::now();
-    let mut current_backoff_ms = 10;
-    let max_backoff_ms = 500;
+    let mut current_backoff_ms = 10u64;
+    let max_backoff_ms = 500u64;
 
     loop {
         let result: redis::RedisResult<bool> =
             redis::cmd("SET").arg(key).arg(&val).arg("NX").arg("PX").arg(ttl).query_async(&mut conn).await;
 
-        if let Ok(true) = result {
-            let duration_ms = start_lock_time.elapsed().as_millis() as i32;
-            let payload_json = serde_json::json!({
-                "key": key,
-                "action": "LOCK",
-                "ttl": ttl,
-                "wait_ms": opt_wait_ms,
-                "val": val,
-            })
-            .to_string();
-            crate::clog::log_dist_lock_redis_lock(key, duration_ms, 200, payload_json);
-            return Ok(val);
+        match result {
+            Ok(true) => {
+                if crate::clog::get_config().is_some() {
+                    let duration_ms = i32::try_from(start_lock_time.elapsed().as_millis()).unwrap_or(i32::MAX);
+                    let payload_json = serde_json::json!({
+                        "key": key,
+                        "action": "LOCK",
+                        "ttl": ttl,
+                        "wait_ms": opt_wait_ms,
+                    })
+                    .to_string();
+                    crate::clog::log_dist_lock_redis_lock(key, duration_ms, 200, payload_json);
+                }
+                return Ok(val);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                invalidate_connection().await;
+                let err_msg = e.to_string();
+                log_redis_lock_err(key, &[key], ttl, opt_wait_ms, start_lock_time, &err_msg);
+                return Err(err_msg);
+            }
         }
 
-        if start.elapsed().as_millis() as u64 >= wait_ms {
-            let duration_ms = start_lock_time.elapsed().as_millis() as i32;
+        if start.elapsed().as_millis() >= wait_ms as u128 {
             let err_msg = format!("Failed to acquire redis lock for key '{}' within {} ms", key, wait_ms);
-            let bt = std::backtrace::Backtrace::force_capture();
-            let bt_str = format!("{}", bt);
-            let mut payload_map = serde_json::json!({
-                "key": key,
-                "action": "LOCK",
-                "ttl": ttl,
-                "wait_ms": opt_wait_ms,
-                "error": err_msg,
-            });
-            let clean_st = crate::clog::clean_stacktrace(&bt_str);
-            if !clean_st.trim().is_empty() {
-                payload_map["stacktrace"] = serde_json::Value::String(clean_st);
-            }
-            crate::clog::log_dist_lock_redis_lock(key, duration_ms, 500, payload_map.to_string());
+            log_redis_lock_err(key, &[key], ttl, opt_wait_ms, start_lock_time, &err_msg);
             return Err(err_msg);
         }
 
@@ -110,9 +170,16 @@ pub(super) async fn dist_lock(key: &str, opt_ttl: Option<i64>, opt_wait_ms: Opti
 }
 
 pub(super) async fn dist_lock_many(keys: Vec<&str>, opt_ttl: Option<i64>, opt_wait_ms: Option<i64>) -> Result<String, String> {
-    let client = REDIS_CLIENT.get().expect("Redis lock client not initialized");
+    if keys.is_empty() {
+        return Err("Redis lock keys cannot be empty".to_string());
+    }
+
+    let client = REDIS_CLIENT.get().ok_or_else(|| "Redis lock client not initialized".to_string())?;
     let ttl = opt_ttl.unwrap_or_else(|| *LOCK_TTL.get().unwrap_or(&30000));
-    let wait_ms = opt_wait_ms.unwrap_or(30000) as u64;
+    if ttl <= 0 {
+        return Err("Redis lock TTL must be greater than 0".to_string());
+    }
+    let wait_ms = opt_wait_ms.unwrap_or(30000).max(0) as u64;
 
     let mut sorted_keys = keys.clone();
     sorted_keys.sort_unstable();
@@ -121,94 +188,74 @@ pub(super) async fn dist_lock_many(keys: Vec<&str>, opt_ttl: Option<i64>, opt_wa
     let action_name = keys.join(",");
     let start_lock_time = std::time::Instant::now();
 
-    let mut conn: redis::aio::MultiplexedConnection = match client.get_multiplexed_async_connection().await {
+    let mut conn = match get_connection(client).await {
         Ok(c) => c,
         Err(e) => {
-            let duration_ms = start_lock_time.elapsed().as_millis() as i32;
             let err_msg = e.to_string();
-            let bt = std::backtrace::Backtrace::force_capture();
-            let bt_str = format!("{}", bt);
-            let mut payload_map = serde_json::json!({
-                "keys": keys,
-                "action": "LOCK",
-                "ttl": ttl,
-                "wait_ms": opt_wait_ms,
-                "error": err_msg,
-            });
-            let clean_st = crate::clog::clean_stacktrace(&bt_str);
-            if !clean_st.trim().is_empty() {
-                payload_map["stacktrace"] = serde_json::Value::String(clean_st);
-            }
-            crate::clog::log_dist_lock_redis_lock(&action_name, duration_ms, 500, payload_map.to_string());
+            log_redis_lock_err(&action_name, &keys, ttl, opt_wait_ms, start_lock_time, &err_msg);
             return Err(err_msg);
         }
     };
 
-    let val = crate::uid::new();
     let start = std::time::Instant::now();
-    let mut current_backoff_ms = 10;
-    let max_backoff_ms = 500;
+    let mut current_backoff_ms = 10u64;
+    let max_backoff_ms = 500u64;
+    let script = redis::Script::new(UNLOCK_LUA);
 
     loop {
-        let mut acquired_keys = Vec::new();
+        let val = crate::uid::new();
+        let attempt_start = std::time::Instant::now();
+        let mut acquired_keys = Vec::with_capacity(sorted_keys.len());
         let mut all_success = true;
+        let mut backend_err: Option<String> = None;
 
         for k in &sorted_keys {
             let result: redis::RedisResult<bool> =
                 redis::cmd("SET").arg(*k).arg(&val).arg("NX").arg("PX").arg(ttl).query_async(&mut conn).await;
 
-            if let Ok(true) = result {
-                acquired_keys.push(*k);
-            } else {
-                all_success = false;
-                break;
+            match result {
+                Ok(true) => acquired_keys.push(*k),
+                Ok(false) => {
+                    all_success = false;
+                    break;
+                }
+                Err(e) => {
+                    all_success = false;
+                    backend_err = Some(e.to_string());
+                    break;
+                }
             }
         }
 
-        if all_success {
-            let duration_ms = start_lock_time.elapsed().as_millis() as i32;
-            let payload_json = serde_json::json!({
-                "keys": keys,
-                "action": "LOCK",
-                "ttl": ttl,
-                "wait_ms": opt_wait_ms,
-                "val": val,
-            })
-            .to_string();
-            crate::clog::log_dist_lock_redis_lock(&action_name, duration_ms, 200, payload_json);
+        // Guard against TTL skew if acquiring all keys took nearly as long as the TTL itself
+        if all_success && attempt_start.elapsed().as_millis() < ttl as u128 {
+            if crate::clog::get_config().is_some() {
+                let duration_ms = i32::try_from(start_lock_time.elapsed().as_millis()).unwrap_or(i32::MAX);
+                let payload_json = serde_json::json!({
+                    "keys": keys,
+                    "action": "LOCK",
+                    "ttl": ttl,
+                    "wait_ms": opt_wait_ms,
+                })
+                .to_string();
+                crate::clog::log_dist_lock_redis_lock(&action_name, duration_ms, 200, payload_json);
+            }
             return Ok(val);
         }
 
         for k in acquired_keys {
-            let script = redis::Script::new(
-                r#"
-                    if redis.call("get",KEYS[1]) == ARGV[1] then
-                        return redis.call("del",KEYS[1])
-                    else
-                        return 0
-                    end
-                    "#,
-            );
             let _: redis::RedisResult<i32> = script.key(k).arg(&val).invoke_async(&mut conn).await;
         }
 
-        if start.elapsed().as_millis() as u64 >= wait_ms {
-            let duration_ms = start_lock_time.elapsed().as_millis() as i32;
+        if let Some(err_msg) = backend_err {
+            invalidate_connection().await;
+            log_redis_lock_err(&action_name, &keys, ttl, opt_wait_ms, start_lock_time, &err_msg);
+            return Err(err_msg);
+        }
+
+        if start.elapsed().as_millis() >= wait_ms as u128 {
             let err_msg = format!("Failed to acquire redis multi-lock for keys '{:?}' within {} ms", keys, wait_ms);
-            let bt = std::backtrace::Backtrace::force_capture();
-            let bt_str = format!("{}", bt);
-            let mut payload_map = serde_json::json!({
-                "keys": keys,
-                "action": "LOCK",
-                "ttl": ttl,
-                "wait_ms": opt_wait_ms,
-                "error": err_msg,
-            });
-            let clean_st = crate::clog::clean_stacktrace(&bt_str);
-            if !clean_st.trim().is_empty() {
-                payload_map["stacktrace"] = serde_json::Value::String(clean_st);
-            }
-            crate::clog::log_dist_lock_redis_lock(&action_name, duration_ms, 500, payload_map.to_string());
+            log_redis_lock_err(&action_name, &keys, ttl, opt_wait_ms, start_lock_time, &err_msg);
             return Err(err_msg);
         }
 
@@ -219,72 +266,83 @@ pub(super) async fn dist_lock_many(keys: Vec<&str>, opt_ttl: Option<i64>, opt_wa
     }
 }
 
-pub(super) async fn dist_unlock(key: &str, val: &str) {
+pub(super) async fn dist_unlock(keys: &[String], val: &str) {
     let start_time = std::time::Instant::now();
     let Some(client) = REDIS_CLIENT.get() else {
         return;
     };
-    let keys: Vec<&str> = key.split(',').collect();
+    let action_name = keys.join(",");
+    let script = redis::Script::new(UNLOCK_LUA);
 
-    match client.get_multiplexed_async_connection().await {
+    match get_connection(client).await {
         Ok(mut conn) => {
             let mut all_ok = true;
-            for k in &keys {
-                let script = redis::Script::new(
-                    r#"
-                        if redis.call("get",KEYS[1]) == ARGV[1] then
-                            return redis.call("del",KEYS[1])
-                        else
-                            return 0
-                        end
-                        "#,
-                );
-                let res: redis::RedisResult<i32> = script.key(*k).arg(val).invoke_async(&mut conn).await;
-                if res.is_err() {
-                    all_ok = false;
+            let mut any_expired = false;
+            for k in keys {
+                let res: redis::RedisResult<i32> = script.key(k).arg(val).invoke_async(&mut conn).await;
+                match res {
+                    Ok(1) => {}
+                    Ok(_) => {
+                        any_expired = true;
+                        tracing::warn!("Redis lock key '{}' was already expired or owned by another holder during unlock", k);
+                    }
+                    Err(e) => {
+                        all_ok = false;
+                        tracing::error!("Failed to unlock redis lock for key '{}': {}", k, e);
+                    }
                 }
             }
-            let duration_ms = start_time.elapsed().as_millis() as i32;
+            if !all_ok {
+                invalidate_connection().await;
+            }
+
+            if crate::clog::get_config().is_none() {
+                return;
+            }
+
+            let duration_ms = i32::try_from(start_time.elapsed().as_millis()).unwrap_or(i32::MAX);
             if all_ok {
                 let payload_json = serde_json::json!({
                     "keys": keys,
                     "action": "UNLOCK",
-                    "val": val,
+                    "expired_or_missing": any_expired,
                 })
                 .to_string();
-                crate::clog::log_dist_lock_redis_unlock(key, duration_ms, 200, payload_json);
+                crate::clog::log_dist_lock_redis_unlock(&action_name, duration_ms, 200, payload_json);
             } else {
-                tracing::error!("Failed to unlock redis lock for key '{}'", key);
                 let bt = std::backtrace::Backtrace::force_capture();
                 let bt_str = format!("{}", bt);
                 let mut payload_map = serde_json::json!({
                     "keys": keys,
                     "action": "UNLOCK",
-                    "val": val,
                     "error": "Failed to unlock one or more redis keys",
                 });
                 let clean_st = crate::clog::clean_stacktrace(&bt_str);
                 if !clean_st.trim().is_empty() {
                     payload_map["stacktrace"] = serde_json::Value::String(clean_st);
                 }
-                crate::clog::log_dist_lock_redis_unlock(key, duration_ms, 500, payload_map.to_string());
+                crate::clog::log_dist_lock_redis_unlock(&action_name, duration_ms, 500, payload_map.to_string());
             }
         }
         Err(e) => {
-            let duration_ms = start_time.elapsed().as_millis() as i32;
+            invalidate_connection().await;
+            if crate::clog::get_config().is_none() {
+                tracing::error!("Failed to connect to redis to unlock '{}': {}", action_name, e);
+                return;
+            }
+            let duration_ms = i32::try_from(start_time.elapsed().as_millis()).unwrap_or(i32::MAX);
             let bt = std::backtrace::Backtrace::force_capture();
             let bt_str = format!("{}", bt);
             let mut payload_map = serde_json::json!({
                 "keys": keys,
                 "action": "UNLOCK",
-                "val": val,
                 "error": e.to_string(),
             });
             let clean_st = crate::clog::clean_stacktrace(&bt_str);
             if !clean_st.trim().is_empty() {
                 payload_map["stacktrace"] = serde_json::Value::String(clean_st);
             }
-            crate::clog::log_dist_lock_redis_unlock(key, duration_ms, 500, payload_map.to_string());
+            crate::clog::log_dist_lock_redis_unlock(&action_name, duration_ms, 500, payload_map.to_string());
         }
     }
 }

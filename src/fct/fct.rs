@@ -18,6 +18,10 @@ use serde::{Deserialize, Serialize};
 
 #[macro_export]
 macro_rules! fct {
+    (-$val:literal) => {{
+        let s = concat!("-", stringify!($val));
+        $crate::fct::FCT(s.parse::<$crate::rust_decimal::Decimal>().expect("invalid fct literal"))
+    }};
     ($val:literal) => {{
         let s = stringify!($val);
         let s = if s.starts_with('"') && s.ends_with('"') { &s[1..s.len() - 1] } else { s };
@@ -258,32 +262,118 @@ macro_rules! impl_cmp_primitive {
     };
 }
 
-impl_cmp_primitive!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
+impl_cmp_primitive!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+impl std::cmp::PartialEq<i128> for FCT {
+    fn eq(&self, other: &i128) -> bool {
+        Decimal::from_i128(*other).is_some_and(|d| self.0 == d)
+    }
+}
+
+impl std::cmp::PartialEq<FCT> for i128 {
+    fn eq(&self, other: &FCT) -> bool {
+        Decimal::from_i128(*self).is_some_and(|d| d == other.0)
+    }
+}
+
+impl std::cmp::PartialOrd<i128> for FCT {
+    fn partial_cmp(&self, other: &i128) -> Option<std::cmp::Ordering> {
+        match Decimal::from_i128(*other) {
+            Some(d) => self.0.partial_cmp(&d),
+            None => Some(if *other > 0 { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater }),
+        }
+    }
+}
+
+impl std::cmp::PartialOrd<FCT> for i128 {
+    fn partial_cmp(&self, other: &FCT) -> Option<std::cmp::Ordering> {
+        match Decimal::from_i128(*self) {
+            Some(d) => d.partial_cmp(&other.0),
+            None => Some(if *self > 0 { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }),
+        }
+    }
+}
+
+impl std::cmp::PartialEq<u128> for FCT {
+    fn eq(&self, other: &u128) -> bool {
+        Decimal::from_u128(*other).is_some_and(|d| self.0 == d)
+    }
+}
+
+impl std::cmp::PartialEq<FCT> for u128 {
+    fn eq(&self, other: &FCT) -> bool {
+        Decimal::from_u128(*self).is_some_and(|d| d == other.0)
+    }
+}
+
+impl std::cmp::PartialOrd<u128> for FCT {
+    fn partial_cmp(&self, other: &u128) -> Option<std::cmp::Ordering> {
+        match Decimal::from_u128(*other) {
+            Some(d) => self.0.partial_cmp(&d),
+            None => Some(std::cmp::Ordering::Less),
+        }
+    }
+}
+
+impl std::cmp::PartialOrd<FCT> for u128 {
+    fn partial_cmp(&self, other: &FCT) -> Option<std::cmp::Ordering> {
+        match Decimal::from_u128(*self) {
+            Some(d) => d.partial_cmp(&other.0),
+            None => Some(std::cmp::Ordering::Greater),
+        }
+    }
+}
 
 macro_rules! impl_cmp_float {
     ($($t:ty, $from:ident),*) => {
         $(
             impl std::cmp::PartialEq<$t> for FCT {
                 fn eq(&self, other: &$t) -> bool {
-                    self.0 == Decimal::$from(*other).unwrap_or_default()
+                    if other.is_nan() {
+                        return false;
+                    }
+                    match Decimal::$from(*other) {
+                        Some(d) if *other != 0.0 && d.is_zero() => false,
+                        Some(d) => self.0 == d,
+                        None => false,
+                    }
                 }
             }
 
             impl std::cmp::PartialEq<FCT> for $t {
                 fn eq(&self, other: &FCT) -> bool {
-                    Decimal::$from(*self).unwrap_or_default() == other.0
+                    other.eq(self)
                 }
             }
 
             impl std::cmp::PartialOrd<$t> for FCT {
                 fn partial_cmp(&self, other: &$t) -> Option<std::cmp::Ordering> {
-                    self.0.partial_cmp(&Decimal::$from(*other).unwrap_or_default())
+                    if other.is_nan() {
+                        return None;
+                    }
+                    match Decimal::$from(*other) {
+                        Some(d) => {
+                            if *other != 0.0 && d.is_zero() && self.0.is_zero() {
+                                return Some(if *other > 0.0 {
+                                    std::cmp::Ordering::Less
+                                } else {
+                                    std::cmp::Ordering::Greater
+                                });
+                            }
+                            self.0.partial_cmp(&d)
+                        }
+                        None => Some(if *other > 0.0 {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }),
+                    }
                 }
             }
 
             impl std::cmp::PartialOrd<FCT> for $t {
                 fn partial_cmp(&self, other: &FCT) -> Option<std::cmp::Ordering> {
-                    Decimal::$from(*self).unwrap_or_default().partial_cmp(&other.0)
+                    other.partial_cmp(self).map(|ord| ord.reverse())
                 }
             }
         )*

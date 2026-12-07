@@ -63,8 +63,9 @@ pub fn init(config: Config) {
         && !url_str.trim().is_empty()
     {
         let (tx, rx) = mpsc::channel::<WorkerCommand>(10_000);
-        let _ = LOG_SENDER.set(tx);
-        tokio::spawn(worker_loop(rx, url_str, service_name));
+        if LOG_SENDER.set(tx).is_ok() {
+            tokio::spawn(worker_loop(rx, url_str, service_name));
+        }
     }
 }
 
@@ -132,7 +133,7 @@ pub fn new_log_entry(
     payload_json: String,
 ) -> Option<LogEntryRequest> {
     let clog_config = get_config()?;
-    let is_excluded = clog_config.exclusion_routes.iter().any(|r| action_name.contains(r));
+    let is_excluded = clog_config.exclusion_routes.iter().any(|r| !r.is_empty() && action_name.contains(r));
     if is_excluded {
         return None;
     }
@@ -489,12 +490,14 @@ async fn worker_loop(mut rx: mpsc::Receiver<WorkerCommand>, target_url: String, 
     let max_batch_bytes = 2 * 1024 * 1024; // 2MB
     let flush_interval = tokio::time::Duration::from_millis(500);
 
-    let mut shutdown_rx = crate::util::lifecycle::subscribe();
+    let mut flush_tick = tokio::time::interval(flush_interval);
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let mut shutdown_rx = crate::util::lifecycle::subscribe_watch();
+    let mut shutdown_flushed = false;
     let mut client: Option<LogServiceClient<Channel>> = None;
 
     loop {
-        let timeout_future = tokio::time::sleep(flush_interval);
-        tokio::pin!(timeout_future);
         tokio::select! {
             maybe_cmd = rx.recv() => {
                 match maybe_cmd {
@@ -507,20 +510,17 @@ async fn worker_loop(mut rx: mpsc::Receiver<WorkerCommand>, target_url: String, 
                         }
                     }
                     Some(WorkerCommand::Flush(done_tx)) => {
-                        while let Ok(cmd) = rx.try_recv() {
-                            match cmd {
-                                WorkerCommand::Log(entry) => {
-                                    total_bytes += entry.payload_json.len();
-                                    buffer.push(*entry);
-                                }
-                                WorkerCommand::Flush(tx) => {
-                                    let _ = tx.send(());
-                                }
-                            }
-                        }
-                        if !buffer.is_empty() {
-                            flush_batch(&mut client, &target_url, &service_name, &mut buffer, &mut total_bytes).await;
-                        }
+                        drain_and_flush(
+                            &mut rx,
+                            &mut client,
+                            &target_url,
+                            &service_name,
+                            &mut buffer,
+                            &mut total_bytes,
+                            max_batch_size,
+                            max_batch_bytes,
+                        )
+                        .await;
                         let _ = done_tx.send(());
                     }
                     None => {
@@ -532,29 +532,63 @@ async fn worker_loop(mut rx: mpsc::Receiver<WorkerCommand>, target_url: String, 
                     }
                 }
             }
-            _ = &mut timeout_future => {
+            _ = flush_tick.tick() => {
                 if !buffer.is_empty() {
                     flush_batch(&mut client, &target_url, &service_name, &mut buffer, &mut total_bytes).await;
                 }
             }
-            _ = shutdown_rx.recv() => {
-                // Application shutdown triggered: drain remaining logs and flush batch
-                while let Ok(cmd) = rx.try_recv() {
-                    match cmd {
-                        WorkerCommand::Log(entry) => {
-                            total_bytes += entry.payload_json.len();
-                            buffer.push(*entry);
-                        }
-                        WorkerCommand::Flush(tx) => {
-                            let _ = tx.send(());
-                        }
-                    }
-                }
-                if !buffer.is_empty() {
-                    flush_batch(&mut client, &target_url, &service_name, &mut buffer, &mut total_bytes).await;
+            res = shutdown_rx.changed(), if !shutdown_flushed => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    shutdown_flushed = true;
+                    // Application shutdown triggered: drain remaining logs in bounded chunks and flush
+                    drain_and_flush(
+                        &mut rx,
+                        &mut client,
+                        &target_url,
+                        &service_name,
+                        &mut buffer,
+                        &mut total_bytes,
+                        max_batch_size,
+                        max_batch_bytes,
+                    )
+                    .await;
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_and_flush(
+    rx: &mut mpsc::Receiver<WorkerCommand>,
+    client: &mut Option<LogServiceClient<Channel>>,
+    target_url: &str,
+    service_name: &str,
+    buffer: &mut Vec<LogEntryRequest>,
+    total_bytes: &mut usize,
+    max_batch_size: usize,
+    max_batch_bytes: usize,
+) {
+    let mut pending_flush_txs = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            WorkerCommand::Log(entry) => {
+                *total_bytes += entry.payload_json.len();
+                buffer.push(*entry);
+                if buffer.len() >= max_batch_size || *total_bytes >= max_batch_bytes {
+                    flush_batch(client, target_url, service_name, buffer, total_bytes).await;
+                }
+            }
+            WorkerCommand::Flush(tx) => {
+                pending_flush_txs.push(tx);
+            }
+        }
+    }
+    if !buffer.is_empty() {
+        flush_batch(client, target_url, service_name, buffer, total_bytes).await;
+    }
+    for tx in pending_flush_txs {
+        let _ = tx.send(());
     }
 }
 
@@ -597,6 +631,17 @@ async fn flush_batch(
     }
 }
 
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub(crate) fn parse_body_to_json_val(s: &str) -> serde_json::Value {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -610,8 +655,21 @@ pub(crate) fn parse_body_to_json_val(s: &str) -> serde_json::Value {
     }
 
     if s.len() > 100_000 {
-        serde_json::Value::String(format!("{}... [TRUNCATED]", &s[..100_000]))
+        serde_json::Value::String(format!("{}... [TRUNCATED]", truncate_utf8(s, 100_000)))
     } else {
         serde_json::Value::String(s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_body_to_json_val_utf8_truncation_safe() {
+        let body = "a".repeat(99_999) + "🔥" + &"b".repeat(50);
+        let val = parse_body_to_json_val(&body);
+        let s = val.as_str().expect("should be string");
+        assert!(s.ends_with("... [TRUNCATED]"));
     }
 }

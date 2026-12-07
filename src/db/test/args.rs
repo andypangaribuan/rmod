@@ -73,3 +73,12 @@ fn test_pg_args_reproducibility() {
 
     assert_eq!(args.collectors.len(), 3);
 }
+
+#[test]
+fn test_nested_pg_args_merges_opt() {
+    let inner: PgArgs<()> = args!(args_opt().table_name("tenant.users"));
+    let outer: PgArgs<()> = args!(args_opt().force_rw(), inner);
+
+    assert!(outer.is_force_rw());
+    assert_eq!(outer.opt.as_ref().and_then(|o| o.table_name.as_deref()), Some("tenant.users"));
+}
