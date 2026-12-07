@@ -50,25 +50,11 @@ pub async fn dist(key: &str, opt: Option<LockOptions>) -> Result<DistLock, Strin
     match t {
         DistLockType::Pg => {
             let (tx, lock_keys) = super::pg_lock::dist_lock(key, wait_ms).await?;
-            Ok(DistLock {
-                keys: vec![key.to_string()],
-                pg_tx: Some(tx),
-                pg_lock_keys: lock_keys,
-                redis_val: None,
-                log_ctx,
-                runtime_handle,
-            })
+            Ok(DistLock { keys: vec![key.to_string()], pg_tx: Some(tx), pg_lock_keys: lock_keys, redis_val: None, log_ctx, runtime_handle })
         }
         DistLockType::Redis => {
             let val = super::redis_lock::dist_lock(key, ttl_ms, wait_ms).await?;
-            Ok(DistLock {
-                keys: vec![key.to_string()],
-                pg_tx: None,
-                pg_lock_keys: vec![],
-                redis_val: Some(val),
-                log_ctx,
-                runtime_handle,
-            })
+            Ok(DistLock { keys: vec![key.to_string()], pg_tx: None, pg_lock_keys: vec![], redis_val: Some(val), log_ctx, runtime_handle })
         }
     }
 }

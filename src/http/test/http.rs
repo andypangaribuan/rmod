@@ -11,7 +11,11 @@
 use crate::future::FuturePool;
 use crate::future::future_burst;
 use crate::http;
-use axum::{Json, Router, http::HeaderMap, routing::{get, post}};
+use axum::{
+    Json, Router,
+    http::HeaderMap,
+    routing::{get, post},
+};
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -34,10 +38,7 @@ async fn spawn_mock_server() -> String {
                 Json(serde_json::json!({ "headers": hdr_map }))
             }),
         )
-        .route(
-            "/post",
-            post(|Json(payload): Json<serde_json::Value>| async move { Json(serde_json::json!({ "json": payload })) }),
-        )
+        .route("/post", post(|Json(payload): Json<serde_json::Value>| async move { Json(serde_json::json!({ "json": payload })) }))
         .route("/ip", get(|| async { Json(serde_json::json!({ "origin": "127.0.0.1" })) }))
         .route("/user-agent", get(|| async { Json(serde_json::json!({ "user-agent": "rmod-test" })) }))
         .route("/headers", get(|| async { Json(serde_json::json!({ "headers": {} })) }))

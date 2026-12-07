@@ -32,12 +32,7 @@ pub struct Tx {
 
 impl Tx {
     pub(crate) fn new(tx: Transaction<'static, Postgres>, key: Option<String>) -> Self {
-        Self {
-            id: crate::uid::new(),
-            key,
-            inner: Arc::new(Mutex::new(Some(tx))),
-            state: Arc::new(AtomicU8::new(TX_ACTIVE)),
-        }
+        Self { id: crate::uid::new(), key, inner: Arc::new(Mutex::new(Some(tx))), state: Arc::new(AtomicU8::new(TX_ACTIVE)) }
     }
 
     pub fn id(&self) -> &str {

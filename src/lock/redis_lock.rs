@@ -83,7 +83,14 @@ pub(crate) async fn initialize_dist_lock(config: &RedisLockConfig) -> Result<(),
     Ok(())
 }
 
-fn log_redis_lock_err(action_name: &str, keys: &[&str], ttl: i64, opt_wait_ms: Option<i64>, start_lock_time: std::time::Instant, err_msg: &str) {
+fn log_redis_lock_err(
+    action_name: &str,
+    keys: &[&str],
+    ttl: i64,
+    opt_wait_ms: Option<i64>,
+    start_lock_time: std::time::Instant,
+    err_msg: &str,
+) {
     if crate::clog::get_config().is_none() {
         return;
     }

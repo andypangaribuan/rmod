@@ -20,9 +20,8 @@ static DOMAIN_TIMEOUTS: LazyLock<DashMap<String, Duration>> = LazyLock::new(Dash
 static MAX_HTTP_BODY_SIZE: OnceLock<usize> = OnceLock::new();
 
 fn max_http_body_size() -> usize {
-    *MAX_HTTP_BODY_SIZE.get_or_init(|| {
-        std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024)
-    })
+    *MAX_HTTP_BODY_SIZE
+        .get_or_init(|| std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024))
 }
 
 static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {

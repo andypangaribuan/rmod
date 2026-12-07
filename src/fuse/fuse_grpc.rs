@@ -21,9 +21,8 @@ const MAX_PROTO_DECODE_DEPTH: usize = 32;
 const MAX_PROTO_SCAN_DEPTH: usize = 16;
 
 fn max_grpc_body_size() -> usize {
-    *MAX_GRPC_BODY_SIZE.get_or_init(|| {
-        std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024)
-    })
+    *MAX_GRPC_BODY_SIZE
+        .get_or_init(|| std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024))
 }
 
 async fn collect_box_body(
@@ -45,10 +44,7 @@ fn rebuild_box_body(bytes: bytes::Bytes, trailers: Option<tonic::codegen::http::
     }
 }
 
-fn extract_grpc_status(
-    headers: &tonic::codegen::http::HeaderMap,
-    trailers: Option<&tonic::codegen::http::HeaderMap>,
-) -> String {
+fn extract_grpc_status(headers: &tonic::codegen::http::HeaderMap, trailers: Option<&tonic::codegen::http::HeaderMap>) -> String {
     trailers
         .and_then(|t| t.get("grpc-status"))
         .or_else(|| headers.get("grpc-status"))

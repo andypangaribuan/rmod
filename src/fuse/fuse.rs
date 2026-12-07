@@ -29,9 +29,8 @@ static MAX_BODY_SIZE: OnceLock<usize> = OnceLock::new();
 static HOSTNAME: OnceLock<String> = OnceLock::new();
 
 fn max_body_size() -> usize {
-    *MAX_BODY_SIZE.get_or_init(|| {
-        std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024)
-    })
+    *MAX_BODY_SIZE
+        .get_or_init(|| std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024))
 }
 
 fn cached_hostname() -> &'static str {
@@ -168,9 +167,8 @@ impl Fuse {
                 let bytes = match axum::body::to_bytes(body, limit).await {
                     Ok(b) => b,
                     Err(err) => {
-                        let is_limit_err = std::error::Error::source(&err)
-                            .and_then(|s| s.downcast_ref::<http_body_util::LengthLimitError>())
-                            .is_some();
+                        let is_limit_err =
+                            std::error::Error::source(&err).and_then(|s| s.downcast_ref::<http_body_util::LengthLimitError>()).is_some();
                         let status = if is_limit_err { StatusCode::PAYLOAD_TOO_LARGE } else { StatusCode::BAD_REQUEST };
                         return status.into_response();
                     }

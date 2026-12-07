@@ -146,11 +146,7 @@ pub(crate) fn build_insert_sql<T>(table_name: &str, columns: &str, opt: Option<&
 
 fn format_truncated_debug<T: std::fmt::Debug>(val: &T) -> String {
     let res_str = format!("{:?}", val);
-    if res_str.len() > 100_000 {
-        format!("{}... [TRUNCATED]", crate::clog::truncate_utf8(&res_str, 100_000))
-    } else {
-        res_str
-    }
+    if res_str.len() > 100_000 { format!("{}... [TRUNCATED]", crate::clog::truncate_utf8(&res_str, 100_000)) } else { res_str }
 }
 
 fn capture_stacktrace_string() -> Option<String> {

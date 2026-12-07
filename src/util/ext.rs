@@ -64,8 +64,7 @@ pub async fn grpc_healthcheck(port: i16) {
         let mut channel = None;
         for _ in 0..10 {
             if let Ok(endpoint) = tonic::transport::Endpoint::from_shared(addr.clone()) {
-                let endpoint =
-                    endpoint.connect_timeout(std::time::Duration::from_secs(2)).timeout(std::time::Duration::from_secs(3));
+                let endpoint = endpoint.connect_timeout(std::time::Duration::from_secs(2)).timeout(std::time::Duration::from_secs(3));
                 if let Ok(ch) = endpoint.connect().await {
                     channel = Some(ch);
                     break;
