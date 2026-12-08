@@ -43,3 +43,13 @@ Rust is managed using `rustup` inside Devbox to ensure exact version parity with
 - RUSTUP_HOME location is on `~/.devbox/global/rust-1.100/.rustup`
 - CARGO_HOME location is on `~/.devbox/global/rust-1.100/.cargo`
 - LIBRARY_PATH location is on `~/.devbox/global/rust-1.100/.devbox/nix/profile/default/lib`
+
+---
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Design Decisions](docs/design-decisions.md)
+- [Security](docs/security.md)
+- [Testing & Release](docs/testing-and-release.md)
+- [Agent Guidelines](AGENTS.md)
