@@ -10,6 +10,34 @@
 
 use std::fmt::Write;
 
+pub(crate) fn validate_sql_identifier(name: &str) -> Result<(), sqlx::Error> {
+    if name.is_empty() {
+        return Err(sqlx::Error::Configuration("SQL table identifier cannot be empty".into()));
+    }
+    let parts: Vec<&str> = name.split('.').collect();
+    if parts.len() > 2 {
+        return Err(sqlx::Error::Configuration(format!("Invalid SQL table identifier '{}'", name).into()));
+    }
+    for part in parts {
+        if part.is_empty() {
+            return Err(sqlx::Error::Configuration(format!("Invalid SQL table identifier '{}'", name).into()));
+        }
+        let mut chars = part.chars();
+        let first = chars.next().unwrap();
+        if !(first.is_ascii_alphabetic() || first == '_') || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            return Err(sqlx::Error::Configuration(format!("Invalid SQL table identifier '{}'", name).into()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_opt_table_name<T>(opt: Option<&crate::db::Opt<T>>) -> Result<(), sqlx::Error> {
+    if let Some(table) = opt.and_then(|o| o.table_name.as_deref()) {
+        validate_sql_identifier(table)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn build_select_sql<T>(table_name: &str, where_clause: &str, opt: Option<&crate::db::Opt<T>>) -> String {
     if let Some(full_query) = opt.and_then(|o| o.full_query.as_ref()) {
         if let Some(new_table) = opt.and_then(|o| o.table_name.as_ref()) {
@@ -27,7 +55,7 @@ pub(crate) fn build_select_sql<T>(table_name: &str, where_clause: &str, opt: Opt
             format!("SELECT * FROM {}", table_name)
         }
     } else if with_deleted_at {
-        format!("SELECT * FROM {} WHERE ({}) AND deleted_at IS NULL", table_name, where_clause)
+        format!("SELECT * FROM {} WHERE deleted_at IS NULL AND ({})", table_name, where_clause)
     } else {
         format!("SELECT * FROM {} WHERE {}", table_name, where_clause)
     };
@@ -57,7 +85,7 @@ pub(crate) fn build_count_sql<T>(table_name: &str, where_clause: &str, opt: Opti
             format!("SELECT COUNT(*) FROM {}", table_name)
         }
     } else if with_deleted_at {
-        format!("SELECT COUNT(*) FROM {} WHERE ({}) AND deleted_at IS NULL", table_name, where_clause)
+        format!("SELECT COUNT(*) FROM {} WHERE deleted_at IS NULL AND ({})", table_name, where_clause)
     } else {
         format!("SELECT COUNT(*) FROM {} WHERE {}", table_name, where_clause)
     };
@@ -92,7 +120,7 @@ pub(crate) fn build_custom_select_sql<T>(
             format!("SELECT {} FROM {}", select_clause, table_name)
         }
     } else if with_deleted_at {
-        format!("SELECT {} FROM {} WHERE ({}) AND deleted_at IS NULL", select_clause, table_name, where_clause)
+        format!("SELECT {} FROM {} WHERE deleted_at IS NULL AND ({})", select_clause, table_name, where_clause)
     } else {
         format!("SELECT {} FROM {} WHERE {}", select_clause, table_name, where_clause)
     };
@@ -155,7 +183,7 @@ fn capture_stacktrace_string() -> Option<String> {
     if !bt_str.trim().is_empty() { Some(bt_str) } else { None }
 }
 
-pub(crate) async fn log_db_exec<F, T, E>(key: Option<&str>, sql: &str, args: Option<&[String]>, fut: F) -> Result<T, E>
+pub(crate) async fn log_db_exec<F, T, E>(key: Option<&str>, sql: &str, args: Option<&[String]>, redact: bool, fut: F) -> Result<T, E>
 where
     F: std::future::Future<Output = Result<T, E>>,
     T: std::fmt::Debug,
@@ -171,7 +199,7 @@ where
 
     match &res {
         Ok(val) => {
-            let res_truncated = format_truncated_debug(val);
+            let res_truncated = if redact { "[REDACTED]".to_string() } else { format_truncated_debug(val) };
             crate::clog::log_db_query(key, sql, args, Some(&res_truncated), duration_ms, 200, None, None);
         }
         Err(e) => {
@@ -183,7 +211,7 @@ where
     res
 }
 
-pub(crate) async fn log_tx_db_exec<F, T, E>(tx: &super::Tx, sql: &str, args: Option<&[String]>, fut: F) -> Result<T, E>
+pub(crate) async fn log_tx_db_exec<F, T, E>(tx: &super::Tx, sql: &str, args: Option<&[String]>, redact: bool, fut: F) -> Result<T, E>
 where
     F: std::future::Future<Output = Result<T, E>>,
     T: std::fmt::Debug,
@@ -199,7 +227,7 @@ where
 
     match &res {
         Ok(val) => {
-            let res_truncated = format_truncated_debug(val);
+            let res_truncated = if redact { "[REDACTED]".to_string() } else { format_truncated_debug(val) };
             crate::clog::log_db_tx_query(&tx.id, tx.key.as_deref(), sql, args, Some(&res_truncated), duration_ms, 200, None, None);
         }
         Err(e) => {
@@ -211,7 +239,7 @@ where
     res
 }
 
-pub(crate) async fn log_db_update<F, T, E>(key: Option<&str>, sql: &str, args: Option<&[String]>, fut: F) -> Result<T, E>
+pub(crate) async fn log_db_update<F, T, E>(key: Option<&str>, sql: &str, args: Option<&[String]>, redact: bool, fut: F) -> Result<T, E>
 where
     F: std::future::Future<Output = Result<T, E>>,
     T: std::fmt::Debug,
@@ -227,7 +255,7 @@ where
 
     match &res {
         Ok(val) => {
-            let res_truncated = format_truncated_debug(val);
+            let res_truncated = if redact { "[REDACTED]".to_string() } else { format_truncated_debug(val) };
             crate::clog::log_db_update(key, sql, args, Some(&res_truncated), duration_ms, 200, None, None);
         }
         Err(e) => {
@@ -239,7 +267,7 @@ where
     res
 }
 
-pub(crate) async fn log_tx_db_update<F, T, E>(tx: &super::Tx, sql: &str, args: Option<&[String]>, fut: F) -> Result<T, E>
+pub(crate) async fn log_tx_db_update<F, T, E>(tx: &super::Tx, sql: &str, args: Option<&[String]>, redact: bool, fut: F) -> Result<T, E>
 where
     F: std::future::Future<Output = Result<T, E>>,
     T: std::fmt::Debug,
@@ -255,7 +283,7 @@ where
 
     match &res {
         Ok(val) => {
-            let res_truncated = format_truncated_debug(val);
+            let res_truncated = if redact { "[REDACTED]".to_string() } else { format_truncated_debug(val) };
             crate::clog::log_db_tx_update(&tx.id, tx.key.as_deref(), sql, args, Some(&res_truncated), duration_ms, 200, None, None);
         }
         Err(e) => {
@@ -277,7 +305,7 @@ where
     res
 }
 
-pub(crate) async fn log_db_execute<F, T, E>(key: Option<&str>, sql: &str, args: Option<&[String]>, fut: F) -> Result<T, E>
+pub(crate) async fn log_db_execute<F, T, E>(key: Option<&str>, sql: &str, args: Option<&[String]>, redact: bool, fut: F) -> Result<T, E>
 where
     F: std::future::Future<Output = Result<T, E>>,
     T: std::fmt::Debug,
@@ -293,7 +321,7 @@ where
 
     match &res {
         Ok(val) => {
-            let res_truncated = format_truncated_debug(val);
+            let res_truncated = if redact { "[REDACTED]".to_string() } else { format_truncated_debug(val) };
             crate::clog::log_db_execute(key, sql, args, Some(&res_truncated), duration_ms, 200, None, None);
         }
         Err(e) => {
@@ -305,7 +333,7 @@ where
     res
 }
 
-pub(crate) async fn log_tx_db_execute<F, T, E>(tx: &super::Tx, sql: &str, args: Option<&[String]>, fut: F) -> Result<T, E>
+pub(crate) async fn log_tx_db_execute<F, T, E>(tx: &super::Tx, sql: &str, args: Option<&[String]>, redact: bool, fut: F) -> Result<T, E>
 where
     F: std::future::Future<Output = Result<T, E>>,
     T: std::fmt::Debug,
@@ -321,7 +349,7 @@ where
 
     match &res {
         Ok(val) => {
-            let res_truncated = format_truncated_debug(val);
+            let res_truncated = if redact { "[REDACTED]".to_string() } else { format_truncated_debug(val) };
             crate::clog::log_db_tx_execute(&tx.id, tx.key.as_deref(), sql, args, Some(&res_truncated), duration_ms, 200, None, None);
         }
         Err(e) => {

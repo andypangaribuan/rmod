@@ -18,12 +18,76 @@ use aes_gcm::{
 };
 use argon2::{
     Algorithm, Argon2, Params, Version,
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
+    password_hash::{
+        PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+        rand_core::{OsRng, RngCore},
+    },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 const KEY_LEN: usize = 32; // AES-256
 const IV_LEN: usize = 12; // GCM standard nonce size
+const TAG_LEN: usize = 16; // GCM authentication tag size
+
+const ARGON2_MIN_M_COST: u32 = 8 * 1024; // 8 MiB
+const ARGON2_MAX_M_COST: u32 = 256 * 1024; // 256 MiB
+const ARGON2_MIN_T_COST: u32 = 1;
+const ARGON2_MAX_T_COST: u32 = 20;
+const ARGON2_MIN_P_COST: u32 = 1;
+const ARGON2_MAX_P_COST: u32 = 16;
+
+/// Recommended AES-256-GCM encryption: generates a fresh random 96-bit nonce per message via `OsRng`
+/// and prepends it to the ciphertext.
+/// Key is expected to be a base64-encoded 32-byte key.
+/// Output is a base64-encoded string containing `[nonce (12B) | ciphertext | tag (16B)]`.
+pub fn encrypt_aead(data: &[u8], key_b64: &str) -> Result<String, String> {
+    let key_bytes = STANDARD.decode(key_b64).map_err(|e| format!("invalid key base64: {}", e))?;
+    let out = encrypt_aead_bytes(data, &key_bytes)?;
+    Ok(STANDARD.encode(out))
+}
+
+/// Recommended AES-256-GCM encryption (raw bytes): generates a fresh random 96-bit nonce via `OsRng`.
+/// Output is `[nonce (12B) | ciphertext | tag (16B)]`.
+pub fn encrypt_aead_bytes(data: &[u8], key_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if key_bytes.len() != KEY_LEN {
+        return Err(format!("invalid key length: expected {} bytes, got {}", KEY_LEN, key_bytes.len()));
+    }
+
+    let mut nonce_bytes = [0u8; IV_LEN];
+    OsRng.fill_bytes(&mut nonce_bytes);
+
+    let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| format!("cipher initialization failed: {:?}", e))?;
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    let ciphertext = cipher.encrypt(nonce, Payload { msg: data, aad: &[] }).map_err(|e| format!("encryption failed: {:?}", e))?;
+
+    let mut output = Vec::with_capacity(IV_LEN + ciphertext.len());
+    output.extend_from_slice(&nonce_bytes);
+    output.extend_from_slice(&ciphertext);
+    Ok(output)
+}
+
+/// Decrypts output produced by [`encrypt_aead`].
+pub fn decrypt_aead(encoded_data: &str, key_b64: &str) -> Result<Vec<u8>, String> {
+    let key_bytes = STANDARD.decode(key_b64).map_err(|e| format!("invalid key base64: {}", e))?;
+    let encrypted_data = STANDARD.decode(encoded_data).map_err(|e| format!("invalid data base64: {}", e))?;
+    decrypt_aead_bytes(&encrypted_data, &key_bytes)
+}
+
+/// Decrypts raw bytes produced by [`encrypt_aead_bytes`] (`[nonce (12B) | ciphertext | tag (16B)]`).
+pub fn decrypt_aead_bytes(encrypted_data: &[u8], key_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if key_bytes.len() != KEY_LEN {
+        return Err(format!("invalid key length: expected {} bytes, got {}", KEY_LEN, key_bytes.len()));
+    }
+    if encrypted_data.len() < IV_LEN + TAG_LEN {
+        return Err("invalid encrypted data length".to_string());
+    }
+
+    let (nonce_bytes, ciphertext) = encrypted_data.split_at(IV_LEN);
+    let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| format!("cipher initialization failed: {:?}", e))?;
+    let nonce = Nonce::from_slice(nonce_bytes);
+
+    cipher.decrypt(nonce, Payload { msg: ciphertext, aad: &[] }).map_err(|e| format!("decryption failed: {:?}", e))
+}
 
 /// Encrypts data using AES-256-GCM.
 /// Key and IV (nonce) are expected to be base64 encoded strings.
@@ -130,6 +194,21 @@ pub fn argon2id_hash(password: &str, salt: Option<&[u8]>) -> Result<String, Stri
 
 pub fn argon2id_match(password: &str, encoded_hash: &str) -> Result<bool, String> {
     let hash = PasswordHash::new(encoded_hash).map_err(|e| e.to_string())?;
+
+    if hash.algorithm != Algorithm::Argon2id.ident() {
+        return Err(format!("unsupported password hash algorithm: {}", hash.algorithm));
+    }
+    if hash.version != Some(Version::V0x13.into()) {
+        return Err("unsupported argon2id version: expected v=19".to_string());
+    }
+
+    let params = Params::try_from(&hash).map_err(|e| format!("invalid argon2id params: {}", e))?;
+    if !(ARGON2_MIN_M_COST..=ARGON2_MAX_M_COST).contains(&params.m_cost())
+        || !(ARGON2_MIN_T_COST..=ARGON2_MAX_T_COST).contains(&params.t_cost())
+        || !(ARGON2_MIN_P_COST..=ARGON2_MAX_P_COST).contains(&params.p_cost())
+    {
+        return Err("argon2id parameters out of allowed security bounds".to_string());
+    }
 
     match Argon2::default().verify_password(password.as_bytes(), &hash) {
         Ok(_) => Ok(true),

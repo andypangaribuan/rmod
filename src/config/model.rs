@@ -8,6 +8,7 @@
  * All Rights Reserved.
  */
 
+#[derive(Clone, Default)]
 pub struct DbConfig {
     pub host: String,
     pub port: u16,
@@ -20,8 +21,11 @@ pub struct DbConfig {
     pub acquire_timeout: Option<i16>,
     pub idle_timeout: Option<i16>,
     pub lock_timeout: Option<i16>,
+    pub ssl_mode: Option<String>,
+    pub ssl_root_cert: Option<String>,
 }
 
+#[derive(Clone, Default)]
 pub struct RedisLockConfig {
     pub host: String,
     pub port: u16,
@@ -29,4 +33,5 @@ pub struct RedisLockConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub ttl: Option<i64>,
+    pub use_tls: Option<bool>,
 }

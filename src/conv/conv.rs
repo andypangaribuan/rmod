@@ -14,3 +14,11 @@ use chrono::{DateTime, Utc};
 pub fn time_parse(dt: DateTime<Utc>, format: &str) -> String {
     dt.format(format).to_string()
 }
+
+/// Fallible version of `time_parse` that returns `Err` instead of panicking on invalid strftime specifiers.
+pub fn try_time_parse(dt: DateTime<Utc>, format: &str) -> Result<String, std::fmt::Error> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    write!(&mut out, "{}", dt.format(format))?;
+    Ok(out)
+}

@@ -10,7 +10,7 @@
 
 use crate::store;
 
-use super::{PgArgs, Tx};
+use super::{PgArgs, Tx, function::validate_opt_table_name};
 pub use sqlx::FromRow;
 
 /// Executes a query using the first initialized database pool and returns exactly one row.
@@ -18,20 +18,22 @@ pub async fn query<T>(sql: &str, args: PgArgs<T>) -> Result<T, sqlx::Error>
 where
     T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(None, sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real();
-        let pool = if use_read { store::db_read() } else { store::db() };
+    super::log_db_exec(None, sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(None)?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate.as_ref())
             && !validate(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(store::db()).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         res.ok_or(sqlx::Error::RowNotFound)
@@ -44,20 +46,22 @@ pub async fn query_on<T>(key: &str, sql: &str, args: PgArgs<T>) -> Result<T, sql
 where
     T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(Some(key), sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real_on(key);
-        let pool = if use_read { store::db_read_on(key) } else { store::db_on(key) };
+    super::log_db_exec(Some(key), sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(Some(key))?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate.as_ref())
             && !validate(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(store::db_on(key)).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         res.ok_or(sqlx::Error::RowNotFound)
@@ -69,12 +73,15 @@ pub async fn tx_query<T>(tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<T, sqlx:
 where
     T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_tx_db_exec(tx, sql, args_opt, async move {
+    super::log_tx_db_exec(tx, sql, args_opt, redact, async move {
+        let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_as_with(sql, args.build_inner()).fetch_one(&mut **inner_tx).await
+        sqlx::query_as_with(sql, inner_args).fetch_one(&mut **inner_tx).await
     })
     .await
 }
@@ -84,20 +91,22 @@ pub async fn fetch<T>(sql: &str, args: PgArgs<T>) -> Result<Option<T>, sqlx::Err
 where
     T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(None, sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real();
-        let pool = if use_read { store::db_read() } else { store::db() };
+    super::log_db_exec(None, sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(None)?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate.as_ref())
             && !validate(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(store::db()).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         Ok(res)
@@ -110,20 +119,22 @@ pub async fn fetch_all<T>(sql: &str, args: PgArgs<T>) -> Result<Vec<T>, sqlx::Er
 where
     T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(None, sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real();
-        let pool = if use_read { store::db_read() } else { store::db() };
+    super::log_db_exec(None, sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(None)?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_all(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(pool).await?;
 
         if use_read
             && let Some(validate_all) = args.opt.as_ref().and_then(|o| o.validate_all.as_ref())
             && !validate_all(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_all(store::db()).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(write_pool).await?;
         }
 
         Ok(res)
@@ -136,20 +147,22 @@ pub async fn fetch_on<T>(key: &str, sql: &str, args: PgArgs<T>) -> Result<Option
 where
     T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(Some(key), sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real_on(key);
-        let pool = if use_read { store::db_read_on(key) } else { store::db_on(key) };
+    super::log_db_exec(Some(key), sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(Some(key))?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate.as_ref())
             && !validate(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(store::db_on(key)).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         Ok(res)
@@ -162,20 +175,22 @@ pub async fn fetch_all_on<T>(key: &str, sql: &str, args: PgArgs<T>) -> Result<Ve
 where
     T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(Some(key), sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real_on(key);
-        let pool = if use_read { store::db_read_on(key) } else { store::db_on(key) };
+    super::log_db_exec(Some(key), sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(Some(key))?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_all(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(pool).await?;
 
         if use_read
             && let Some(validate_all) = args.opt.as_ref().and_then(|o| o.validate_all.as_ref())
             && !validate_all(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_all(store::db_on(key)).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(write_pool).await?;
         }
 
         Ok(res)
@@ -187,12 +202,15 @@ pub async fn tx_fetch<T>(tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<Option<T
 where
     T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_tx_db_exec(tx, sql, args_opt, async move {
+    super::log_tx_db_exec(tx, sql, args_opt, redact, async move {
+        let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_as_with(sql, args.build_inner()).fetch_optional(&mut **inner_tx).await
+        sqlx::query_as_with(sql, inner_args).fetch_optional(&mut **inner_tx).await
     })
     .await
 }
@@ -201,31 +219,36 @@ pub async fn tx_fetch_all<T>(tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<Vec<
 where
     T: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_tx_db_exec(tx, sql, args_opt, async move {
+    super::log_tx_db_exec(tx, sql, args_opt, redact, async move {
+        let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_as_with(sql, args.build_inner()).fetch_all(&mut **inner_tx).await
+        sqlx::query_as_with(sql, inner_args).fetch_all(&mut **inner_tx).await
     })
     .await
 }
 
 pub async fn count<T>(sql: &str, args: PgArgs<T>) -> Result<i64, sqlx::Error> {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(None, sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real();
-        let pool = if use_read { store::db_read() } else { store::db() };
+    super::log_db_exec(None, sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(None)?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res: i64 = sqlx::query_scalar_with(sql, args.build_inner()).fetch_one(pool).await?;
+        let mut res: i64 = sqlx::query_scalar_with(sql, args.build_inner()?).fetch_one(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate_count.as_ref())
             && !validate(res)
         {
-            res = sqlx::query_scalar_with(sql, args.build_inner()).fetch_one(store::db()).await?;
+            res = sqlx::query_scalar_with(sql, args.build_inner()?).fetch_one(write_pool).await?;
         }
 
         Ok(res)
@@ -234,20 +257,22 @@ pub async fn count<T>(sql: &str, args: PgArgs<T>) -> Result<i64, sqlx::Error> {
 }
 
 pub async fn count_on<T>(key: &str, sql: &str, args: PgArgs<T>) -> Result<i64, sqlx::Error> {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(Some(key), sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real_on(key);
-        let pool = if use_read { store::db_read_on(key) } else { store::db_on(key) };
+    super::log_db_exec(Some(key), sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(Some(key))?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res: i64 = sqlx::query_scalar_with(sql, args.build_inner()).fetch_one(pool).await?;
+        let mut res: i64 = sqlx::query_scalar_with(sql, args.build_inner()?).fetch_one(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate_count.as_ref())
             && !validate(res)
         {
-            res = sqlx::query_scalar_with(sql, args.build_inner()).fetch_one(store::db_on(key)).await?;
+            res = sqlx::query_scalar_with(sql, args.build_inner()?).fetch_one(write_pool).await?;
         }
 
         Ok(res)
@@ -256,12 +281,15 @@ pub async fn count_on<T>(key: &str, sql: &str, args: PgArgs<T>) -> Result<i64, s
 }
 
 pub async fn tx_count<T>(tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<i64, sqlx::Error> {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_tx_db_exec(tx, sql, args_opt, async move {
+    super::log_tx_db_exec(tx, sql, args_opt, redact, async move {
+        let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_scalar_with(sql, args.build_inner()).fetch_one(&mut **inner_tx).await
+        sqlx::query_scalar_with(sql, inner_args).fetch_one(&mut **inner_tx).await
     })
     .await
 }
@@ -270,20 +298,19 @@ pub async fn select<T, A>(sql: &str, args: PgArgs<T>) -> Result<A, sqlx::Error>
 where
     A: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(None, sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real();
-        let pool = if use_read { store::db_read() } else { store::db() };
+    super::log_db_exec(None, sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(None)?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read && res.is_none() {
-            // Fallback or retry on master could be added if needed, but for now we just try it directly.
-            // Wait, normally `query` requires fetching exactly one row. If `fetch_optional` is None, we error or return A?
-            // Query returns `Result<T, Error>`. Let's fallback like `query` does if None.
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(store::db()).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         res.ok_or(sqlx::Error::RowNotFound)
@@ -295,17 +322,19 @@ pub async fn select_on<T, A>(key: &str, sql: &str, args: PgArgs<T>) -> Result<A,
 where
     A: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(Some(key), sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real_on(key);
-        let pool = if use_read { store::db_read_on(key) } else { store::db_on(key) };
+    super::log_db_exec(Some(key), sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(Some(key))?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read && res.is_none() {
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_optional(store::db_on(key)).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         res.ok_or(sqlx::Error::RowNotFound)
@@ -317,17 +346,19 @@ pub async fn select_all<T, A>(sql: &str, args: PgArgs<T>) -> Result<Vec<A>, sqlx
 where
     A: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(None, sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real();
-        let pool = if use_read { store::db_read() } else { store::db() };
+    super::log_db_exec(None, sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(None)?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_all(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(pool).await?;
 
         if use_read && res.is_empty() {
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_all(store::db()).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(write_pool).await?;
         }
 
         Ok(res)
@@ -339,17 +370,19 @@ pub async fn select_all_on<T, A>(key: &str, sql: &str, args: PgArgs<T>) -> Resul
 where
     A: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_db_exec(Some(key), sql, args_opt, async move {
-        let force_rw = args.is_force_rw();
-        let use_read = !force_rw && store::db_is_read_real_on(key);
-        let pool = if use_read { store::db_read_on(key) } else { store::db_on(key) };
+    super::log_db_exec(Some(key), sql, args_opt, redact, async move {
+        let (write_pool, read_pool) = store::try_get_pools_pair(Some(key))?;
+        let use_read = !args.is_force_rw() && read_pool.is_some();
+        let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()).fetch_all(pool).await?;
+        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(pool).await?;
 
         if use_read && res.is_empty() {
-            res = sqlx::query_as_with(sql, args.build_inner()).fetch_all(store::db_on(key)).await?;
+            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(write_pool).await?;
         }
 
         Ok(res)
@@ -361,12 +394,15 @@ pub async fn tx_select<T, A>(tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<A, s
 where
     A: for<'r> FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin + std::fmt::Debug + 'static,
 {
-    let debug_args = if args.is_empty() { None } else { Some(args.values().to_vec()) };
+    validate_opt_table_name(args.opt.as_ref())?;
+    let redact = args.is_redact_log();
+    let debug_args = args.log_values();
     let args_opt = debug_args.as_deref();
-    super::log_tx_db_exec(tx, sql, args_opt, async move {
+    super::log_tx_db_exec(tx, sql, args_opt, redact, async move {
+        let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_as_with(sql, args.build_inner()).fetch_one(&mut **inner_tx).await
+        sqlx::query_as_with(sql, inner_args).fetch_one(&mut **inner_tx).await
     })
     .await
 }

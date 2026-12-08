@@ -8,28 +8,32 @@
  * All Rights Reserved.
  */
 
-use siphasher::sip::SipHasher13;
+use sha2::{Digest, Sha256};
 use sqlx::Postgres;
-use std::{
-    hash::{Hash, Hasher},
-    sync::OnceLock,
-};
+use std::sync::OnceLock;
 
 static POOL: OnceLock<sqlx::PgPool> = OnceLock::new();
 static LOCK_TIMEOUT: OnceLock<i16> = OnceLock::new();
+static LOCK_SCHEMA: OnceLock<String> = OnceLock::new();
+
+pub(super) fn hash_lock_key(schema: &str, key: &str) -> (i32, i32) {
+    let mut hasher = Sha256::new();
+    hasher.update(schema.as_bytes());
+    hasher.update(b":");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let k1 = i32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let k2 = i32::from_be_bytes([digest[4], digest[5], digest[6], digest[7]]);
+    (k1, k2)
+}
 
 pub(crate) async fn initialize_dist_lock(config: &crate::config::DbConfig) -> Result<(), String> {
     if super::LOCK_TYPE.get().is_some() || POOL.get().is_some() {
         return Err("Distribution lock already initialized".to_string());
     }
 
-    let connect_options = sqlx::postgres::PgConnectOptions::new()
-        .host(&config.host)
-        .port(config.port)
-        .username(&config.username)
-        .password(&config.password)
-        .database(&config.database)
-        .options([("search_path", config.schema.as_deref().unwrap_or("public"))]);
+    let connect_options = crate::config::app_config::build_pg_connect_options(config).map_err(|e| e.to_string())?;
+    let schema = config.schema.as_deref().unwrap_or("public").to_string();
 
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(config.max_connections)
@@ -48,6 +52,7 @@ pub(crate) async fn initialize_dist_lock(config: &crate::config::DbConfig) -> Re
         return Err("Pg Lock Pool already initialized".to_string());
     }
     LOCK_TIMEOUT.set(config.lock_timeout.unwrap_or(30).max(0)).ok();
+    LOCK_SCHEMA.set(schema).ok();
     Ok(())
 }
 
@@ -90,15 +95,10 @@ pub(super) async fn dist_lock_many(
     let default_timeout_ms = (*LOCK_TIMEOUT.get().unwrap_or(&30)).max(0) as i64 * 1000;
     let timeout_ms = opt_wait_ms.unwrap_or(default_timeout_ms).max(0) as u64;
 
+    let schema = LOCK_SCHEMA.get().map(String::as_str).unwrap_or("public");
     let mut lock_keys = Vec::with_capacity(keys.len());
     for key in &keys {
-        let mut hasher = SipHasher13::new_with_keys(0, 0);
-        key.hash(&mut hasher);
-        let hash = hasher.finish();
-        // Split 64-bit hash into two 32-bit integers for Postgres compat
-        let k1 = (hash >> 32) as i32;
-        let k2 = (hash & 0xFFFFFFFF) as i32;
-        lock_keys.push((k1, k2));
+        lock_keys.push(hash_lock_key(schema, key));
     }
 
     lock_keys.sort_unstable();

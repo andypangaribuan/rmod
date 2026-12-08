@@ -10,7 +10,7 @@
 
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{ItemFn, parse_macro_input};
+use syn::{FnArg, ItemFn, Pat, parse_macro_input};
 
 #[proc_macro_attribute]
 pub fn fuse_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -22,12 +22,18 @@ pub fn fuse_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
     let name = &sig.ident;
     let attrs = &input.attrs;
 
-    // We expect the signature to be: async fn name(ctx: &mut FuseRContext) -> FuseResult
-    // We will transform it to: fn name(ctx: &mut FuseRContext) -> BoxFuture<'_, FuseResult>
+    // Preserve the user's parameter identifier (defaulting to `ctx` if omitted or non-ident)
+    let param_pat = match sig.inputs.first() {
+        Some(FnArg::Typed(pat_type)) => match &*pat_type.pat {
+            Pat::Ident(pat_ident) => quote! { #pat_ident },
+            _ => quote! { ctx },
+        },
+        _ => quote! { ctx },
+    };
 
     let expanded = quote! {
         #(#attrs)*
-        #vis fn #name(ctx: &mut rmod::fuse::FuseRContext) -> rmod::fuse::BoxFuture<'_, rmod::fuse::FuseResult> {
+        #vis fn #name(#param_pat: &mut ::rmod::fuse::FuseRContext) -> ::rmod::fuse::BoxFuture<'_, ::rmod::fuse::FuseResult> {
             Box::pin(async move #body)
         }
     };

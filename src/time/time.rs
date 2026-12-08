@@ -39,6 +39,18 @@ pub fn format(dt: DateTime<Utc>, format: &str) -> String {
     dt.format(format).to_string()
 }
 
+/// Fallible version of `format` that returns `Err` instead of panicking on invalid strftime specifiers.
+pub fn try_format(dt: DateTime<Utc>, format: &str) -> Result<String, std::fmt::Error> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if let Some(tz) = crate::store::get_timezone().and_then(|tz_str| tz_str.parse::<Tz>().ok()) {
+        write!(&mut out, "{}", dt.with_timezone(&tz).format(format))?;
+    } else {
+        write!(&mut out, "{}", dt.format(format))?;
+    }
+    Ok(out)
+}
+
 pub fn from_rfc3339(rfc3339: &str) -> Result<DateTime<Utc>, chrono::ParseError> {
     DateTime::parse_from_rfc3339(rfc3339).map(|dt| dt.with_timezone(&Utc))
 }
@@ -105,15 +117,38 @@ pub fn to_duration(duration: &str) -> Duration {
     if ms < 0 { Duration::from_secs(0) } else { Duration::from_millis(ms as u64) }
 }
 
+/// Fallible version of `to_duration`. Returns `Err` on invalid format, overflow, or negative values.
+pub fn try_to_duration(duration: &str) -> Result<Duration, String> {
+    let delta = try_to_delta(duration)?;
+    delta.to_std().map_err(|_| format!("Duration cannot be negative: '{}'", duration))
+}
+
 pub fn to_delta(duration: &str) -> TimeDelta {
-    if duration.is_empty() {
-        return TimeDelta::zero();
+    try_to_delta(duration).unwrap_or_else(|_| TimeDelta::zero())
+}
+
+/// Fallible version of `to_delta`. Supports case-insensitive units, rejects double signs (e.g. `"--10s"`),
+/// and safely handles integer/negation overflow without panicking.
+pub fn try_to_delta(duration: &str) -> Result<TimeDelta, String> {
+    let trimmed = duration.trim();
+    if trimmed.is_empty() {
+        return Err("Duration string cannot be empty".to_string());
     }
 
-    let (duration, is_neg) =
-        if let Some(stripped) = duration.trim().strip_prefix('-') { (stripped, true) } else { (duration.trim(), false) };
+    let (body, is_neg) = if let Some(stripped) = trimmed.strip_prefix('-') {
+        (stripped.trim_start(), true)
+    } else if let Some(stripped) = trimmed.strip_prefix('+') {
+        (stripped.trim_start(), false)
+    } else {
+        (trimmed, false)
+    };
 
-    let mut val_str = duration;
+    if body.is_empty() || body.starts_with('-') || body.starts_with('+') {
+        return Err(format!("Invalid duration sign in '{}'", duration));
+    }
+
+    let lower = body.to_ascii_lowercase();
+    let mut val_str = body;
     let mut unit = "s";
 
     // Longest to shortest to avoid partial matches on trailing 's'
@@ -136,23 +171,28 @@ pub fn to_delta(duration: &str) -> TimeDelta {
     ];
 
     for (u, suf) in suffixes {
-        if let Some(stripped) = duration.strip_suffix(suf) {
-            val_str = stripped.trim_end();
+        if lower.ends_with(suf) {
+            val_str = body[..body.len() - suf.len()].trim_end();
             unit = u;
             break;
         }
     }
 
-    let val = val_str.parse::<i64>().unwrap_or(0);
+    let val = val_str.parse::<i64>().map_err(|e| format!("Invalid duration number in '{}': {}", duration, e))?;
 
     let delta = match unit {
-        "ms" => TimeDelta::try_milliseconds(val).unwrap_or_default(),
-        "s" => TimeDelta::try_seconds(val).unwrap_or_default(),
-        "m" => TimeDelta::try_minutes(val).unwrap_or_default(),
-        "h" => TimeDelta::try_hours(val).unwrap_or_default(),
-        "d" => TimeDelta::try_days(val).unwrap_or_default(),
-        _ => TimeDelta::try_seconds(val).unwrap_or_default(),
-    };
+        "ms" => TimeDelta::try_milliseconds(val),
+        "s" => TimeDelta::try_seconds(val),
+        "m" => TimeDelta::try_minutes(val),
+        "h" => TimeDelta::try_hours(val),
+        "d" => TimeDelta::try_days(val),
+        _ => TimeDelta::try_seconds(val),
+    }
+    .ok_or_else(|| format!("Duration overflow in '{}'", duration))?;
 
-    if is_neg { -delta } else { delta }
+    if is_neg {
+        TimeDelta::zero().checked_sub(&delta).ok_or_else(|| format!("Duration negation overflow in '{}'", duration))
+    } else {
+        Ok(delta)
+    }
 }

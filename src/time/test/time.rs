@@ -67,3 +67,28 @@ fn test_to_duration() {
     assert_eq!(to_duration("invalid"), Duration::from_secs(0));
     assert_eq!(to_duration("10x"), Duration::from_secs(0)); // suffix 'x' not handled -> "10x" parse u64 fails -> 0
 }
+
+#[test]
+fn test_try_to_delta_and_try_format() {
+    // Case-insensitive suffixes
+    assert_eq!(try_to_delta("5M").unwrap(), TimeDelta::minutes(5));
+    assert_eq!(try_to_delta("2HOURS").unwrap(), TimeDelta::hours(2));
+    assert_eq!(try_to_delta("-10S").unwrap(), TimeDelta::seconds(-10));
+    assert_eq!(try_to_delta("+15ms").unwrap(), TimeDelta::milliseconds(15));
+
+    // Reject double signs & overflow without panicking
+    assert!(try_to_delta("--10s").is_err());
+    assert!(try_to_delta("+-10s").is_err());
+    assert!(try_to_delta("").is_err());
+    assert!(try_to_delta("9999999999999999999999d").is_err());
+    assert_eq!(to_delta("--10s"), TimeDelta::zero());
+
+    // try_to_duration rejects negative values
+    assert!(try_to_duration("-5s").is_err());
+    assert_eq!(try_to_duration("5M").unwrap(), Duration::from_secs(300));
+
+    // try_format returns Err on invalid strftime specifier instead of panicking
+    let dt = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
+    assert_eq!(try_format(dt, "%Y-%m-%d").unwrap(), "2026-01-02");
+    assert!(try_format(dt, "%Q").is_err());
+}

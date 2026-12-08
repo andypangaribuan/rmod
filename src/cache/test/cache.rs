@@ -117,3 +117,57 @@ async fn test_cache_exp() {
     let val2_expired = get_exp::<String>(group, "key2").await;
     assert_eq!(val2_expired, None, "key2 should be expired now");
 }
+
+#[tokio::test]
+async fn test_cache_ttl_and_exp_registry_isolation_and_invalidation() {
+    let shared_name = "shared_registry_test_group";
+    add_group_ttl::<String>(shared_name, "10m", 100);
+    add_group_exp::<String>(shared_name, 100);
+
+    put_ttl::<String>(shared_name, "k1", "from_ttl".to_string()).await;
+    put_exp::<String>(shared_name, "k1", "from_exp".to_string(), "10m").await;
+
+    assert_eq!(get_ttl::<String>(shared_name, "k1").await, Some("from_ttl".to_string()));
+    assert_eq!(get_exp::<String>(shared_name, "k1").await, Some("from_exp".to_string()));
+
+    // Invalidate individual key
+    invalidate_ttl::<String>(shared_name, "k1").await;
+    assert_eq!(get_ttl::<String>(shared_name, "k1").await, None);
+    assert_eq!(get_exp::<String>(shared_name, "k1").await, Some("from_exp".to_string()));
+
+    // Invalidate all in EXP
+    put_exp::<String>(shared_name, "k2", "v2".to_string(), "10m").await;
+    invalidate_all_exp::<String>(shared_name);
+    assert_eq!(get_exp::<String>(shared_name, "k1").await, None);
+    assert_eq!(get_exp::<String>(shared_name, "k2").await, None);
+
+    // Single-flight get_or_try_insert_ttl and get_or_try_insert_exp
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c1 = calls.clone();
+    let v1 = get_or_try_insert_ttl::<String, String, _>(shared_name, "sf", async move {
+        c1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("computed".to_string())
+    })
+    .await
+    .unwrap();
+    let c2 = calls.clone();
+    let v2 = get_or_try_insert_ttl::<String, String, _>(shared_name, "sf", async move {
+        c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok("should_not_run".to_string())
+    })
+    .await
+    .unwrap();
+    assert_eq!(v1, "computed");
+    assert_eq!(v2, "computed");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let ve =
+        get_or_try_insert_exp::<String, String, _>(shared_name, "sf_exp", "10m", async { Ok("exp_computed".to_string()) }).await.unwrap();
+    assert_eq!(ve, "exp_computed");
+
+    // Remove groups
+    assert!(remove_group_ttl(shared_name));
+    assert!(!remove_group_ttl(shared_name));
+    assert!(remove_group_exp(shared_name));
+    assert!(!remove_group_exp(shared_name));
+}

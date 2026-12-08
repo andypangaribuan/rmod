@@ -35,8 +35,7 @@ http-body-util = "0.1.3"
 tonic-health = "0.12.3"
 chrono-tz = "0.10.0"
 percent-encoding = "2.3.1"
-redis = { version = "1.0.5", features = ["tokio-comp"] }
-siphasher = "1.0.2"
+redis = { version = "1.0.5", features = ["tokio-comp", "tokio-rustls-comp"] }
 moka = { version = "0.12.15", features = ["future", "sync"] }
 dashmap = "6.1.0"
 tracing = "0.1"

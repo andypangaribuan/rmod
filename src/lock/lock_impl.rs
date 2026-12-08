@@ -44,6 +44,21 @@ impl Drop for DistLock {
 }
 
 impl DistLock {
+    /// Extends the lease TTL of a Redis distributed lock if still held by this instance.
+    /// For PostgreSQL transaction advisory locks, returns `Ok(true)` while the lock is held
+    /// (PG xact locks remain held for the duration of the transaction).
+    /// Returns `Ok(false)` if the lock was already unlocked or expired/re-acquired by another holder.
+    pub async fn extend<T: crate::time::ToDuration>(&self, duration: T) -> Result<bool, String> {
+        if let Some(ref val) = self.redis_val {
+            let ttl_ms = i64::try_from(duration.to_duration().as_millis()).unwrap_or(i64::MAX);
+            if ttl_ms <= 0 {
+                return Err("Lock extension TTL must be greater than 0".to_string());
+            }
+            return super::redis_lock::dist_extend(&self.keys, val, ttl_ms).await;
+        }
+        Ok(self.pg_tx.is_some())
+    }
+
     pub async fn unlock(mut self) {
         self.perform_unlock().await;
     }

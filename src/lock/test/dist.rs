@@ -35,6 +35,8 @@ async fn initialize_pg() -> Result<(), String> {
         acquire_timeout: Some(30),
         idle_timeout: Some(10),
         lock_timeout: Some(30),
+        ssl_mode: None,
+        ssl_root_cert: None,
     };
 
     config::pg_lock(&config).await
@@ -55,8 +57,9 @@ async fn test_dist_lock_pg_combined() {
 
     let key = "test_pg_dist_lock_key";
 
-    // 1. Test lock acquisition
+    // 1. Test lock acquisition and extend
     let lock1 = dist(key, None).await.expect("Failed to acquire first lock");
+    assert!(lock1.extend("30s").await.expect("PG lock extend should succeed while held"));
 
     // 2. Test lock collision (should fail or block and timeout)
     let start = Instant::now();
@@ -91,4 +94,18 @@ async fn test_dist_lock_pg_combined() {
     let lock_many_3 =
         dist_many(keys, Some(opt().wait(std::time::Duration::from_millis(100)))).await.expect("Failed to acquire multi-lock after unlock");
     lock_many_3.unlock().await;
+}
+
+#[test]
+fn test_pg_lock_sha256_deterministic_and_schema_isolated() {
+    use super::super::pg_lock::hash_lock_key;
+
+    let a1 = hash_lock_key("public", "order:123");
+    let a2 = hash_lock_key("public", "order:123");
+    let b = hash_lock_key("tenant_b", "order:123");
+    let c = hash_lock_key("public", "order:124");
+
+    assert_eq!(a1, a2, "SHA-256 advisory lock keys must be deterministic");
+    assert_ne!(a1, b, "Different PostgreSQL schemas must produce distinct advisory lock keys");
+    assert_ne!(a1, c, "Different keys must produce distinct advisory lock keys");
 }

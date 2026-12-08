@@ -119,15 +119,51 @@ pub fn get_db_conn_info(key: Option<&str>) -> Option<DbConnInfo> {
     Some(info)
 }
 
+pub(crate) fn try_get_pools_pair(key: Option<&str>) -> Result<(&'static Pool<Postgres>, Option<&'static Pool<Postgres>>), sqlx::Error> {
+    let store = get_db_store().read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pools = match key {
+        Some(k) => store
+            .map
+            .get(k)
+            .copied()
+            .ok_or_else(|| sqlx::Error::Configuration(format!("DB pool with key '{}' is not initialized", k).into()))?,
+        None => {
+            let first_key = store.keys.first().ok_or_else(|| sqlx::Error::Configuration("No DB pools initialized".into()))?;
+            store
+                .map
+                .get(first_key)
+                .copied()
+                .ok_or_else(|| sqlx::Error::Configuration(format!("DB pool with key '{}' is not initialized", first_key).into()))?
+        }
+    };
+    Ok((&pools.write, pools.read.as_ref()))
+}
+
 fn get_pools(key: &str) -> &'static DbPools {
     let store = get_db_store().read().unwrap_or_else(|poisoned| poisoned.into_inner());
-    store.map.get(key).copied().unwrap_or_else(|| {
-        if let Some(first_key) = store.keys.first() {
-            store.map.get(first_key).copied().unwrap()
-        } else {
-            panic!("DB Pool with key '{}' not initialized and no fallback pools exist", key)
-        }
-    })
+    store.map.get(key).copied().unwrap_or_else(|| panic!("DB Pool with key '{}' is not initialized", key))
+}
+
+/// Gets the write database pool for the first initialized key without panicking.
+pub fn try_db() -> Result<&'static Pool<Postgres>, sqlx::Error> {
+    Ok(try_get_pools_pair(None)?.0)
+}
+
+/// Gets the read database pool (or write fallback) for the first initialized key without panicking.
+pub fn try_db_read() -> Result<&'static Pool<Postgres>, sqlx::Error> {
+    let (write, read) = try_get_pools_pair(None)?;
+    Ok(read.unwrap_or(write))
+}
+
+/// Gets the write database pool for a specific key without falling back to another database.
+pub fn try_db_on(key: &str) -> Result<&'static Pool<Postgres>, sqlx::Error> {
+    Ok(try_get_pools_pair(Some(key))?.0)
+}
+
+/// Gets the read database pool (or same-key write fallback) for a specific key without falling back to another database.
+pub fn try_db_read_on(key: &str) -> Result<&'static Pool<Postgres>, sqlx::Error> {
+    let (write, read) = try_get_pools_pair(Some(key))?;
+    Ok(read.unwrap_or(write))
 }
 
 pub fn is_db_exists(key: &str) -> bool {
@@ -185,10 +221,15 @@ pub fn db_read_on(key: &str) -> &'static Pool<Postgres> {
     pools.read.as_ref().unwrap_or(&pools.write)
 }
 
-pub(crate) fn db_is_read_real() -> bool {
-    get_first_pools().read.is_some()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(crate) fn db_is_read_real_on(key: &str) -> bool {
-    get_pools(key).read.is_some()
+    #[test]
+    fn test_try_db_on_missing_key_returns_err() {
+        let missing = "__nonexistent_tenant_key_for_test__";
+        assert!(try_db_on(missing).is_err());
+        assert!(try_db_read_on(missing).is_err());
+        assert!(try_get_pools_pair(Some(missing)).is_err());
+    }
 }

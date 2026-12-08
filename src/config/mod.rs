@@ -8,7 +8,7 @@
  * All Rights Reserved.
  */
 
-mod app_config;
+pub(crate) mod app_config;
 mod dist_lock;
 mod model;
 

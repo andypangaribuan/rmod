@@ -11,7 +11,7 @@
 use super::model::DbConfig;
 use sqlx::{
     Pool, Postgres,
-    postgres::{PgConnectOptions, PgPoolOptions},
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 use std::time::Duration;
 
@@ -25,14 +25,31 @@ pub fn graceful_shutdown() {
 }
 
 pub async fn healthcheck() {
-    let grpc_port: i16 = crate::util::env::int_or("APP_PORT_GRPC", 0);
-    if grpc_port > 0 {
-        crate::util::ext::grpc_healthcheck(grpc_port).await;
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() <= 1 || args[1] != "--healthcheck" {
+        return;
     }
 
-    let rest_port: i16 = crate::util::env::int_or("APP_PORT_RESTFUL", 0);
-    if rest_port > 0 {
-        crate::util::ext::healthcheck(rest_port);
+    let grpc_port: u16 = crate::util::env::int_or("APP_PORT_GRPC", 0);
+    let rest_port: u16 = crate::util::env::int_or("APP_PORT_RESTFUL", 0);
+
+    if grpc_port == 0 && rest_port == 0 {
+        eprintln!("healthcheck failed: neither APP_PORT_GRPC nor APP_PORT_RESTFUL is configured");
+        std::process::exit(1);
+    }
+
+    let mut all_ok = true;
+    if grpc_port > 0 && !crate::util::ext::check_grpc_health(grpc_port).await {
+        all_ok = false;
+    }
+    if rest_port > 0 && !crate::util::ext::check_rest_health(rest_port) {
+        all_ok = false;
+    }
+
+    if all_ok {
+        std::process::exit(0);
+    } else {
+        std::process::exit(1);
     }
 }
 
@@ -50,14 +67,65 @@ pub async fn db_setup(
     Ok(())
 }
 
-async fn create_db_pool(config: &DbConfig) -> Result<Pool<Postgres>, sqlx::Error> {
-    let connect_options = PgConnectOptions::new()
+pub(crate) fn validate_pg_schema(schema: &str) -> Result<(), sqlx::Error> {
+    if schema.is_empty() {
+        return Err(sqlx::Error::Configuration("PostgreSQL schema cannot be empty".into()));
+    }
+    for part in schema.split(',') {
+        if part.is_empty() {
+            return Err(sqlx::Error::Configuration(format!("Invalid PostgreSQL schema '{}'", schema).into()));
+        }
+        let mut chars = part.chars();
+        let first = chars.next().unwrap();
+        if !(first.is_ascii_alphabetic() || first == '_') || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            return Err(sqlx::Error::Configuration(format!("Invalid PostgreSQL schema identifier '{}'", part).into()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_pg_connect_options(config: &DbConfig) -> Result<PgConnectOptions, sqlx::Error> {
+    let schema = config.schema.as_deref().unwrap_or("public");
+    validate_pg_schema(schema)?;
+
+    let mut connect_options = PgConnectOptions::new()
         .host(&config.host)
         .port(config.port)
         .username(&config.username)
         .password(&config.password)
         .database(&config.database)
-        .options([("search_path", config.schema.as_deref().unwrap_or("public"))]);
+        .options([("search_path", schema)]);
+
+    if let Some(ref mode_str) = config.ssl_mode {
+        let trimmed = mode_str.trim();
+        if !trimmed.is_empty() {
+            let mode = match trimmed.to_ascii_lowercase().as_str() {
+                "disable" => PgSslMode::Disable,
+                "allow" => PgSslMode::Allow,
+                "prefer" => PgSslMode::Prefer,
+                "require" => PgSslMode::Require,
+                "verify-ca" => PgSslMode::VerifyCa,
+                "verify-full" => PgSslMode::VerifyFull,
+                other => {
+                    return Err(sqlx::Error::Configuration(format!("Invalid PostgreSQL ssl_mode '{}'", other).into()));
+                }
+            };
+            connect_options = connect_options.ssl_mode(mode);
+        }
+    }
+
+    if let Some(ref cert_path) = config.ssl_root_cert {
+        let trimmed = cert_path.trim();
+        if !trimmed.is_empty() {
+            connect_options = connect_options.ssl_root_cert(trimmed);
+        }
+    }
+
+    Ok(connect_options)
+}
+
+async fn create_db_pool(config: &DbConfig) -> Result<Pool<Postgres>, sqlx::Error> {
+    let connect_options = build_pg_connect_options(config)?;
 
     let pool = PgPoolOptions::new()
         .max_connections(config.max_connections)

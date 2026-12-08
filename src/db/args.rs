@@ -15,7 +15,7 @@ mod tests;
 use sqlx::Arguments;
 use sqlx::postgres::PgArguments;
 
-pub type PgArgCollector = Box<dyn Fn(&mut PgArguments) + Send + Sync>;
+pub type PgArgCollector = Box<dyn Fn(&mut PgArguments) -> Result<(), sqlx::error::BoxDynError> + Send + Sync>;
 pub type OptValidator<T> = Box<dyn Fn(&Option<T>) -> bool + Send + Sync>;
 pub type OptValidatorAll<T> = Box<dyn Fn(&Vec<T>) -> bool + Send + Sync>;
 pub type OptValidatorCount = Box<dyn Fn(i64) -> bool + Send + Sync>;
@@ -26,6 +26,7 @@ pub struct Opt<T = ()> {
     pub(crate) full_query: Option<String>,
     pub(crate) force_rw: Option<bool>,
     pub(crate) with_deleted_at: Option<bool>,
+    pub(crate) redact_log: Option<bool>,
     pub(crate) validate: Option<OptValidator<T>>,
     pub(crate) validate_all: Option<OptValidatorAll<T>>,
     pub(crate) validate_count: Option<OptValidatorCount>,
@@ -39,6 +40,7 @@ impl<T> Default for Opt<T> {
             full_query: None,
             force_rw: None,
             with_deleted_at: None,
+            redact_log: None,
             validate: None,
             validate_all: None,
             validate_count: None,
@@ -76,6 +78,11 @@ impl<T> Opt<T> {
         self
     }
 
+    pub fn redact_log(mut self) -> Self {
+        self.redact_log = Some(true);
+        self
+    }
+
     pub fn validate(mut self, f: impl Fn(&Option<T>) -> bool + Send + Sync + 'static) -> Self {
         self.validate = Some(Box::new(f));
         self
@@ -106,6 +113,9 @@ impl<T> Opt<T> {
         }
         if other.with_deleted_at.is_some() {
             self.with_deleted_at = other.with_deleted_at;
+        }
+        if other.redact_log.is_some() {
+            self.redact_log = other.redact_log;
         }
         if other.validate.is_some() {
             self.validate = other.validate;
@@ -170,16 +180,30 @@ impl<T> PgArgs<T> {
         arg.add_to(self);
     }
 
-    pub(crate) fn build_inner(&self) -> PgArguments {
+    pub(crate) fn build_inner(&self) -> Result<PgArguments, sqlx::Error> {
         let mut inner = PgArguments::default();
         for collector in &self.collectors {
-            collector(&mut inner);
+            collector(&mut inner).map_err(sqlx::Error::Encode)?;
         }
-        inner
+        Ok(inner)
     }
 
     pub(crate) fn is_force_rw(&self) -> bool {
         self.opt.as_ref().and_then(|o| o.force_rw).unwrap_or(false)
+    }
+
+    pub(crate) fn is_redact_log(&self) -> bool {
+        self.opt.as_ref().and_then(|o| o.redact_log).unwrap_or(false)
+    }
+
+    pub(crate) fn log_values(&self) -> Option<Vec<String>> {
+        if self.is_empty() {
+            None
+        } else if self.is_redact_log() {
+            Some(vec!["[REDACTED]".to_string()])
+        } else {
+            Some(self.values().to_vec())
+        }
     }
 
     pub fn take_opt(&mut self) -> Option<Opt<T>> {
@@ -217,9 +241,7 @@ where
 {
     fn add_to(self, args: &mut PgArgs<T>) {
         args.debug_values.push(format!("{:?}", self));
-        args.collectors.push(Box::new(move |inner| {
-            let _ = inner.add(self.clone());
-        }));
+        args.collectors.push(Box::new(move |inner| inner.add(self.clone())));
     }
 }
 
@@ -249,16 +271,7 @@ impl<T> PgArg<T> for PgArgs<T> {
 }
 
 pub fn args_opt<T>() -> Opt<T> {
-    Opt {
-        table_name: None,
-        tail_query: None,
-        full_query: None,
-        force_rw: None,
-        with_deleted_at: None,
-        validate: None,
-        validate_all: None,
-        validate_count: None,
-    }
+    Opt::default()
 }
 
 #[macro_export]

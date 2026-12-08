@@ -66,6 +66,7 @@ where
 
     /// Executes a query using the first initialized database pool (e.g., INSERT, UPDATE, DELETE).
     pub async fn execute(&self, sql: &str, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        super::function::validate_opt_table_name(args.opt.as_ref())?;
         let base_sql = args.opt.as_mut().and_then(|o| o.full_query.take());
         let raw_sql = base_sql.as_deref().unwrap_or(sql);
         let final_sql = if let Some(new_table) = args.opt.as_ref().and_then(|o| o.table_name.as_ref()) {
@@ -78,6 +79,7 @@ where
 
     /// Executes a query on a specific database.
     pub async fn execute_on(&self, key: &str, sql: &str, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        super::function::validate_opt_table_name(args.opt.as_ref())?;
         let base_sql = args.opt.as_mut().and_then(|o| o.full_query.take());
         let raw_sql = base_sql.as_deref().unwrap_or(sql);
         let final_sql = if let Some(new_table) = args.opt.as_ref().and_then(|o| o.table_name.as_ref()) {
@@ -105,6 +107,7 @@ where
     }
 
     pub async fn insert(&self, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        super::function::validate_opt_table_name(args.opt.as_ref())?;
         let sql = build_insert_sql(self.table_name, self.columns, args.opt.as_ref());
         if let Some(opt) = args.opt.as_mut() {
             opt.full_query = None;
@@ -113,6 +116,7 @@ where
     }
 
     pub async fn insert_on(&self, key: &str, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        super::function::validate_opt_table_name(args.opt.as_ref())?;
         let sql = build_insert_sql(self.table_name, self.columns, args.opt.as_ref());
         if let Some(opt) = args.opt.as_mut() {
             opt.full_query = None;
@@ -136,6 +140,7 @@ where
     }
 
     pub async fn tx_execute(&self, tx: &Tx, sql: &str, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        super::function::validate_opt_table_name(args.opt.as_ref())?;
         let base_sql = args.opt.as_mut().and_then(|o| o.full_query.take());
         let raw_sql = base_sql.as_deref().unwrap_or(sql);
         let final_sql = if let Some(new_table) = args.opt.as_ref().and_then(|o| o.table_name.as_ref()) {
@@ -147,6 +152,7 @@ where
     }
 
     pub async fn tx_insert(&self, tx: &Tx, mut args: PgArgs<T>) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+        super::function::validate_opt_table_name(args.opt.as_ref())?;
         let sql = build_insert_sql(self.table_name, self.columns, args.opt.as_ref());
         if let Some(opt) = args.opt.as_mut() {
             opt.full_query = None;

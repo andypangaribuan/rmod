@@ -213,3 +213,32 @@ fn test_zx_env_fallback() {
     assert_eq!(string_opt("ZX_COMMENT"), None);
     assert_eq!(string_opt("ZX_NON_EXISTENT_VAR"), None);
 }
+
+#[test]
+fn test_zx_env_hash_in_password_escapes_and_trimming() {
+    let _guard = ENV_TEST_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+    unsafe {
+        env::set_var(
+            "ZX_ENV",
+            r#"
+            ZX_PASS_HASH=my#secret#pass
+            ZX_PASS_HASH_WITH_COMMENT=my#secret # trailing comment
+            ZX_SPACED_QUOTED="  keep spaces  "
+            ZX_ESCAPED_QUOTED="say \"hi\" \\ ok"
+            ZX_SINGLE_HASH='p#ss # not comment'
+            "#,
+        );
+        env::set_var("TRIMMED_PORT", " 8080 ");
+        env::set_var("TRIMMED_BOOL", " true ");
+        env::set_var("TRAILING_LIST", "10, 20, ");
+    }
+
+    assert_eq!(string("ZX_PASS_HASH"), "my#secret#pass");
+    assert_eq!(string("ZX_PASS_HASH_WITH_COMMENT"), "my#secret");
+    assert_eq!(string("ZX_SPACED_QUOTED"), "  keep spaces  ");
+    assert_eq!(string("ZX_ESCAPED_QUOTED"), "say \"hi\" \\ ok");
+    assert_eq!(string("ZX_SINGLE_HASH"), "p#ss # not comment");
+    assert_eq!(int::<u16>("TRIMMED_PORT"), 8080);
+    assert!(bool("TRIMMED_BOOL"));
+    assert_eq!(ls::<u16>("TRAILING_LIST", ","), vec![10, 20]);
+}

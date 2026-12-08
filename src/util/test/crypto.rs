@@ -126,3 +126,48 @@ fn test_encrypt_iv_length() {
     let res_16 = encrypt_raw(b"test", key, iv_16);
     assert!(res_16.is_err());
 }
+
+#[test]
+fn test_encrypt_decrypt_aead_random_nonce_and_tamper_detection() {
+    let key = b"this-is-a-32-byte-secret-key-123";
+    let key_b64 = STANDARD.encode(key);
+    let data = b"sensitive financial payload";
+
+    let ct1 = encrypt_aead(data, &key_b64).unwrap();
+    let ct2 = encrypt_aead(data, &key_b64).unwrap();
+    assert_ne!(ct1, ct2, "AEAD must generate a fresh random nonce per encryption");
+
+    assert_eq!(decrypt_aead(&ct1, &key_b64).unwrap(), data);
+    assert_eq!(decrypt_aead(&ct2, &key_b64).unwrap(), data);
+
+    // Tampered ciphertext must fail authentication
+    let mut raw = STANDARD.decode(&ct1).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0x01;
+    let tampered = STANDARD.encode(&raw);
+    assert!(decrypt_aead(&tampered, &key_b64).is_err());
+
+    // Raw key bytes API
+    let bct = encrypt_aead_bytes(data, key).unwrap();
+    assert_eq!(decrypt_aead_bytes(&bct, key).unwrap(), data);
+    assert!(decrypt_aead_bytes(b"short", key).is_err());
+}
+
+#[test]
+fn test_argon2id_match_rejects_downgraded_or_extreme_params() {
+    // Reject argon2i algorithm
+    let fake_argon2i = "$argon2i$v=19$m=30720,t=6,p=3$c29tZS1zYWx0LTEyMzQ1Ng$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    assert!(argon2id_match("pw", fake_argon2i).is_err());
+
+    // Reject older Argon2 version v=16
+    let fake_v16 = "$argon2id$v=16$m=30720,t=6,p=3$c29tZS1zYWx0LTEyMzQ1Ng$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    assert!(argon2id_match("pw", fake_v16).is_err());
+
+    // Reject excessive memory DoS hash (m=524288 = 512 MiB > 256 MiB cap)
+    let dos_mem = "$argon2id$v=19$m=524288,t=6,p=3$c29tZS1zYWx0LTEyMzQ1Ng$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    assert!(argon2id_match("pw", dos_mem).is_err());
+
+    // Reject too-weak memory (m=1024 < 8 MiB floor)
+    let weak_mem = "$argon2id$v=19$m=1024,t=6,p=3$c29tZS1zYWx0LTEyMzQ1Ng$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    assert!(argon2id_match("pw", weak_mem).is_err());
+}

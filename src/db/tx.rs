@@ -78,6 +78,43 @@ impl Tx {
         }
     }
 
+    pub async fn rollback_async(&self) -> Result<(), sqlx::Error> {
+        if self.state.compare_exchange(TX_ACTIVE, TX_ROLLED_BACK, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return Ok(());
+        }
+
+        let tx = {
+            let mut lock = self.inner.lock().await;
+            lock.take()
+        };
+
+        if let Some(tx) = tx {
+            let start = std::time::Instant::now();
+            let res = tx.rollback().await;
+            let duration_ms = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
+
+            match res {
+                Ok(_) => {
+                    if crate::clog::get_config().is_some() {
+                        crate::clog::log_tx_rollback(&self.id, self.key.as_deref(), duration_ms, 200, None, None);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    if crate::clog::get_config().is_some() {
+                        let bt = std::backtrace::Backtrace::force_capture();
+                        let bt_str = format!("{}", bt);
+                        let stacktrace = if !bt_str.trim().is_empty() { Some(bt_str.as_str()) } else { None };
+                        crate::clog::log_tx_rollback(&self.id, self.key.as_deref(), duration_ms, 500, Some(&e.to_string()), stacktrace);
+                    }
+                    Err(e)
+                }
+            }
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn rollback(&self) {
         if self.state.compare_exchange(TX_ACTIVE, TX_ROLLED_BACK, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return;
@@ -139,7 +176,7 @@ impl Drop for Tx {
 
 pub async fn tx() -> Result<Tx, sqlx::Error> {
     let start = std::time::Instant::now();
-    let pool = store::db();
+    let pool = store::try_db()?;
     let res = pool.begin().await;
     let duration_ms = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
 
@@ -165,7 +202,7 @@ pub async fn tx() -> Result<Tx, sqlx::Error> {
 
 pub async fn tx_on(key: &str) -> Result<Tx, sqlx::Error> {
     let start = std::time::Instant::now();
-    let pool = store::db_on(key);
+    let pool = store::try_db_on(key)?;
     let res = pool.begin().await;
     let duration_ms = i32::try_from(start.elapsed().as_millis()).unwrap_or(i32::MAX);
 

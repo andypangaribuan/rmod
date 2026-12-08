@@ -66,10 +66,10 @@ fn test_pg_args_reproducibility() {
     let args: PgArgs<()> = args!(1, "two", 3.0);
 
     // First build
-    let _inner1 = args.build_inner();
+    let _inner1 = args.build_inner().unwrap();
 
     // Second build (should not panic or lose data)
-    let _inner2 = args.build_inner();
+    let _inner2 = args.build_inner().unwrap();
 
     assert_eq!(args.collectors.len(), 3);
 }
@@ -81,4 +81,48 @@ fn test_nested_pg_args_merges_opt() {
 
     assert!(outer.is_force_rw());
     assert_eq!(outer.opt.as_ref().and_then(|o| o.table_name.as_deref()), Some("tenant.users"));
+}
+
+#[test]
+fn test_redact_log_option() {
+    let args: PgArgs<()> = args!("secret-token", args_opt().redact_log());
+    assert!(args.is_redact_log());
+    assert_eq!(args.log_values(), Some(vec!["[REDACTED]".to_string()]));
+}
+
+#[test]
+fn test_sql_identifier_and_pg_schema_validation() {
+    use crate::config::app_config::validate_pg_schema;
+    use crate::db::validate_sql_identifier;
+
+    // Valid SQL table identifiers
+    assert!(validate_sql_identifier("users").is_ok());
+    assert!(validate_sql_identifier("partner_1.transactions_2026").is_ok());
+
+    // Invalid / SQL injection attempts
+    assert!(validate_sql_identifier("").is_err());
+    assert!(validate_sql_identifier("users; DROP TABLE accounts--").is_err());
+    assert!(validate_sql_identifier("users WHERE 1=1").is_err());
+    assert!(validate_sql_identifier("a.b.c").is_err());
+    assert!(validate_sql_identifier("123bad").is_err());
+
+    // Valid PG schemas
+    assert!(validate_pg_schema("public").is_ok());
+    assert!(validate_pg_schema("tenant_a,public").is_ok());
+
+    // Invalid / GUC injection attempts
+    assert!(validate_pg_schema("").is_err());
+    assert!(validate_pg_schema("public -c statement_timeout=0").is_err());
+    assert!(validate_pg_schema("public;DROP TABLE x").is_err());
+}
+
+#[test]
+fn test_soft_delete_where_clause_precedence() {
+    let opt = args_opt::<()>().with_deleted_at(true);
+    let sql = crate::db::build_select_sql::<()>("users", "role = $1 OR role = $2", Some(&opt));
+    assert!(
+        sql.contains("WHERE deleted_at IS NULL AND (role = $1 OR role = $2)"),
+        "soft-delete predicate must wrap user OR condition safely: {}",
+        sql
+    );
 }

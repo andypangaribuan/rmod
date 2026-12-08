@@ -83,6 +83,23 @@ macro_rules! endpoints_inner {
 }
 
 mod r_context_client_ip;
+pub use r_context_client_ip::set_trusted_proxies;
+
+/// Explicit HTML response wrapper so `Fuse` never auto-sniffs arbitrary `String` responses as HTML.
+#[derive(Clone, Debug)]
+pub struct FuseHtml(pub String);
+
+impl From<String> for FuseHtml {
+    fn from(s: String) -> Self {
+        Self(s)
+    }
+}
+
+impl From<&str> for FuseHtml {
+    fn from(s: &str) -> Self {
+        Self(s.to_string())
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FuseResSource {
@@ -514,13 +531,10 @@ impl FuseRContext {
         if let (Some(status), Some(body)) = (self.res_status, &self.res_body)
             && self.response.is_none()
         {
-            if let Some(text) = body.downcast_ref::<String>() {
-                let trimmed = text.trim();
-                if trimmed.starts_with("<") {
-                    self.response = Some((status, axum::response::Html(text.clone())).into_response());
-                } else {
-                    self.response = Some((status, text.clone()).into_response());
-                }
+            if let Some(html) = body.downcast_ref::<FuseHtml>() {
+                self.response = Some((status, axum::response::Html(html.0.clone())).into_response());
+            } else if let Some(text) = body.downcast_ref::<String>() {
+                self.response = Some((status, text.clone()).into_response());
             } else if let Some(text) = body.downcast_ref::<&'static str>() {
                 self.response = Some((status, (*text).to_string()).into_response());
             } else if let Some(json) = body.downcast_ref::<serde_json::Value>() {
@@ -535,6 +549,9 @@ impl FuseRContext {
 
     pub fn body_text(&self) -> String {
         if let Some(body) = &self.res_body {
+            if let Some(h) = body.downcast_ref::<FuseHtml>() {
+                return h.0.clone();
+            }
             if let Some(s) = body.downcast_ref::<String>() {
                 return s.clone();
             }
@@ -741,6 +758,14 @@ impl FuseRContext {
 
     #[inline(never)]
     #[track_caller]
+    pub fn html(&mut self, status: StatusCode, body: impl Into<String>) -> FuseResult {
+        let loc = std::panic::Location::caller();
+        self.update_location_and_backtrace(status, loc);
+        Ok((status, Arc::new(FuseHtml(body.into()))))
+    }
+
+    #[inline(never)]
+    #[track_caller]
     pub fn ok<T: Send + Sync + 'static>(&mut self, status: StatusCode, body: T) -> FuseResult {
         let loc = std::panic::Location::caller();
         self.update_location_and_backtrace(status, loc);
@@ -769,5 +794,39 @@ impl FuseRContext {
         let loc = std::panic::Location::caller();
         self.update_location_and_backtrace(status, loc);
         (status, Arc::new(body))
+    }
+}
+
+#[cfg(test)]
+mod fuse_html_tests {
+    use super::*;
+
+    fn dummy_defer(ctx: &mut FuseRContext) -> BoxFuture<'_, FuseResult> {
+        Box::pin(async move {
+            let status = ctx.res_status.unwrap_or(StatusCode::OK);
+            let body = ctx.res_body.clone().unwrap_or_else(|| Arc::new(()));
+            Ok((status, body))
+        })
+    }
+
+    #[tokio::test]
+    async fn test_plain_string_starting_with_lt_is_not_sniffed_as_html() {
+        let req = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        let mut ctx = FuseRContext::new(req);
+        let handlers: Vec<FuseHandler> =
+            vec![|c: &mut FuseRContext| Box::pin(async move { c.ok(StatusCode::OK, "<script>alert(1)</script>".to_string()) })];
+        let res = ctx.res_handle(Arc::new(vec![]), dummy_defer, Arc::new(handlers), "GET /test").await;
+        let ct = res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(ct.starts_with("text/plain"), "expected text/plain, got '{}'", ct);
+    }
+
+    #[tokio::test]
+    async fn test_fuse_html_returns_text_html() {
+        let req = Request::builder().uri("/page").body(Body::empty()).unwrap();
+        let mut ctx = FuseRContext::new(req);
+        let handlers: Vec<FuseHandler> = vec![|c: &mut FuseRContext| Box::pin(async move { c.html(StatusCode::OK, "<h1>Hello</h1>") })];
+        let res = ctx.res_handle(Arc::new(vec![]), dummy_defer, Arc::new(handlers), "GET /page").await;
+        let ct = res.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
+        assert!(ct.starts_with("text/html"), "expected text/html, got '{}'", ct);
     }
 }

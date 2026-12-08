@@ -28,6 +28,14 @@ else
 end
 "#;
 
+const EXTEND_LUA: &str = r#"
+if redis.call("get",KEYS[1]) == ARGV[1] then
+    return redis.call("pexpire",KEYS[1],ARGV[2])
+else
+    return 0
+end
+"#;
+
 async fn get_connection(client: &redis::Client) -> Result<redis::aio::MultiplexedConnection, redis::RedisError> {
     if let Some(conn) = REDIS_CONN.read().await.clone() {
         return Ok(conn);
@@ -67,10 +75,13 @@ pub(crate) async fn initialize_dist_lock(config: &RedisLockConfig) -> Result<(),
         redis_settings = redis_settings.set_password(pass);
     }
 
-    let conn_info = redis::ConnectionAddr::Tcp(config.host.clone(), config.port)
-        .into_connection_info()
-        .map_err(|e| e.to_string())?
-        .set_redis_settings(redis_settings);
+    let addr = if config.use_tls.unwrap_or(false) {
+        redis::ConnectionAddr::TcpTls { host: config.host.clone(), port: config.port, insecure: false, tls_params: None }
+    } else {
+        redis::ConnectionAddr::Tcp(config.host.clone(), config.port)
+    };
+
+    let conn_info = addr.into_connection_info().map_err(|e| e.to_string())?.set_redis_settings(redis_settings);
 
     let client = redis::Client::open(conn_info).map_err(|e| e.to_string())?;
     if super::LOCK_TYPE.set(super::DistLockType::Redis).is_err() {
@@ -271,6 +282,42 @@ pub(super) async fn dist_lock_many(keys: Vec<&str>, opt_ttl: Option<i64>, opt_wa
 
         current_backoff_ms = (current_backoff_ms * 2).min(max_backoff_ms);
     }
+}
+
+pub(super) async fn dist_extend(keys: &[String], val: &str, ttl_ms: i64) -> Result<bool, String> {
+    if ttl_ms <= 0 {
+        return Err("Redis lock TTL must be greater than 0".to_string());
+    }
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    let client = REDIS_CLIENT.get().ok_or_else(|| "Redis lock client not initialized".to_string())?;
+    let mut conn = match get_connection(client).await {
+        Ok(c) => c,
+        Err(e) => {
+            invalidate_connection().await;
+            return Err(e.to_string());
+        }
+    };
+
+    let script = redis::Script::new(EXTEND_LUA);
+    let mut all_extended = true;
+    for k in keys {
+        let res: redis::RedisResult<i32> = script.key(k).arg(val).arg(ttl_ms).invoke_async(&mut conn).await;
+        match res {
+            Ok(1) => {}
+            Ok(_) => {
+                all_extended = false;
+                tracing::warn!("Redis lock key '{}' could not be extended (expired or owned by another holder)", k);
+            }
+            Err(e) => {
+                invalidate_connection().await;
+                return Err(e.to_string());
+            }
+        }
+    }
+
+    Ok(all_extended)
 }
 
 pub(super) async fn dist_unlock(keys: &[String], val: &str) {

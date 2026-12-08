@@ -157,3 +157,20 @@ fn test_float_and_int128_edge_cases() {
     assert_eq!(fct!(-1.5), fct!("-1.5"));
     assert_eq!(fct!(-10), fct!("-10"));
 }
+
+#[test]
+fn test_checked_arithmetic_and_preserved_json_and_float_ops() {
+    // Checked ops prevent panic on divide-by-zero and overflow
+    assert_eq!(fct!(10).checked_add(fct!(5)), Some(fct!(15)));
+    assert_eq!(fct!(10).checked_sub(fct!(3)), Some(fct!(7)));
+    assert_eq!(fct!(10).checked_mul(fct!(2.5)), Some(fct!(25)));
+    assert_eq!(fct!(10).checked_div(fct!(4)), Some(fct!(2.5)));
+    assert_eq!(fct!(10).checked_div(fct!(0)), None);
+    assert_eq!(fct!(10).checked_rem(fct!(0)), None);
+    assert_eq!(crate::FCT(rust_decimal::Decimal::MAX).checked_add(fct!(1)), None);
+
+    // Numeric JSON format and float operators remain preserved for wire contracts
+    assert!(fct!(123.45).to_json().is_number());
+    assert_eq!(fct!(10) * 1.5_f64, fct!(15));
+    assert_eq!(fct!(10) + 0.5_f64, fct!(10.5));
+}

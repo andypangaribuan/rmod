@@ -10,13 +10,14 @@
 
 use crate::clog;
 use dashmap::DashMap;
-use reqwest::{Client, Method, Response, header::HeaderMap};
+use reqwest::{Client, Method, Response, header::HeaderMap, redirect};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 
 static DOMAIN_TIMEOUTS: LazyLock<DashMap<String, Duration>> = LazyLock::new(DashMap::new);
+static INTERNAL_DOMAINS: LazyLock<RwLock<Vec<String>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 static MAX_HTTP_BODY_SIZE: OnceLock<usize> = OnceLock::new();
 
 fn max_http_body_size() -> usize {
@@ -25,14 +26,73 @@ fn max_http_body_size() -> usize {
 }
 
 static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    let redirect_policy = redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        // Block HTTPS -> HTTP protocol downgrades on redirect
+        if let Some(prev) = attempt.previous().last()
+            && prev.scheme() == "https"
+            && attempt.url().scheme() == "http"
+        {
+            return attempt.stop();
+        }
+        attempt.follow()
+    });
+
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(100)
+        .redirect(redirect_policy)
         .build()
         .unwrap_or_default()
 });
+
+/// Registers trusted internal domains or URLs (e.g. `"http://cron-agent:10101"`, `".svc.cluster.local"`).
+/// Internal context headers (`x-trace-id`, `x-parent-uid`, `x-user-uid`, `x-partner-uid`) are only
+/// automatically attached when calling these hosts (or loopback `127.0.0.1` / `localhost`).
+pub fn set_internal_domains(domains: Vec<String>) {
+    let normalized: Vec<String> = domains
+        .into_iter()
+        .filter_map(|d| {
+            let trimmed = d.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(u) = reqwest::Url::parse(trimmed)
+                && let Some(h) = u.host_str()
+            {
+                return Some(h.to_ascii_lowercase());
+            }
+            Some(trimmed.to_ascii_lowercase())
+        })
+        .collect();
+    let mut guard = INTERNAL_DOMAINS.write().unwrap_or_else(|p| p.into_inner());
+    *guard = normalized;
+}
+
+fn is_internal_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost" || host_lower == "127.0.0.1" || host_lower == "::1" || host_lower == "[::1]" {
+        return true;
+    }
+    let guard = INTERNAL_DOMAINS.read().unwrap_or_else(|p| p.into_inner());
+    guard.iter().any(|entry| {
+        if let Some(suffix) = entry.strip_prefix('.') {
+            host_lower == suffix || host_lower.ends_with(entry.as_str())
+        } else {
+            host_lower == *entry
+        }
+    })
+}
 
 fn get_domain(url: &str) -> String {
     reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| h.to_string())).unwrap_or_else(|| "default".to_string())
@@ -87,28 +147,30 @@ async fn request<T: Serialize>(
         }
     }
 
-    if !head_map.contains_key("x-trace-id")
-        && let Ok(v) = reqwest::header::HeaderValue::from_str(&trace_id)
-    {
-        head_map.insert("x-trace-id", v);
-    }
-    if let Some(ref p_uid) = parent_uid
-        && !head_map.contains_key("x-parent-uid")
-        && let Ok(v) = reqwest::header::HeaderValue::from_str(p_uid)
-    {
-        head_map.insert("x-parent-uid", v);
-    }
-    if let Some(u_uid) = ctx.as_ref().and_then(|c| c.user_uid.as_ref())
-        && !head_map.contains_key("x-user-uid")
-        && let Ok(v) = reqwest::header::HeaderValue::from_str(u_uid)
-    {
-        head_map.insert("x-user-uid", v);
-    }
-    if let Some(pt_uid) = ctx.as_ref().and_then(|c| c.partner_uid.as_ref())
-        && !head_map.contains_key("x-partner-uid")
-        && let Ok(v) = reqwest::header::HeaderValue::from_str(pt_uid)
-    {
-        head_map.insert("x-partner-uid", v);
+    if is_internal_url(url) {
+        if !head_map.contains_key("x-trace-id")
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(&trace_id)
+        {
+            head_map.insert("x-trace-id", v);
+        }
+        if let Some(ref p_uid) = parent_uid
+            && !head_map.contains_key("x-parent-uid")
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(p_uid)
+        {
+            head_map.insert("x-parent-uid", v);
+        }
+        if let Some(u_uid) = ctx.as_ref().and_then(|c| c.user_uid.as_ref())
+            && !head_map.contains_key("x-user-uid")
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(u_uid)
+        {
+            head_map.insert("x-user-uid", v);
+        }
+        if let Some(pt_uid) = ctx.as_ref().and_then(|c| c.partner_uid.as_ref())
+            && !head_map.contains_key("x-partner-uid")
+            && let Ok(v) = reqwest::header::HeaderValue::from_str(pt_uid)
+        {
+            head_map.insert("x-partner-uid", v);
+        }
     }
     rb = rb.headers(head_map);
 
@@ -350,4 +412,35 @@ pub async fn delete(
 #[cfg(test)]
 pub(crate) fn clear_cache() {
     DOMAIN_TIMEOUTS.clear();
+}
+
+#[cfg(test)]
+mod internal_domain_tests {
+    use super::*;
+
+    #[test]
+    fn test_is_internal_url_allowlist() {
+        set_internal_domains(vec![
+            "http://cron-agent:10101".to_string(),
+            ".svc.cluster.local".to_string(),
+            "internal.example.com".to_string(),
+        ]);
+
+        // Loopback is always internal
+        assert!(is_internal_url("http://127.0.0.1:8080/health"));
+        assert!(is_internal_url("http://localhost:3000/api"));
+        assert!(is_internal_url("http://[::1]:8080/api"));
+
+        // Configured hosts and suffix matches
+        assert!(is_internal_url("http://cron-agent:10101/v1/run"));
+        assert!(is_internal_url("https://CRON-AGENT/v1/run"));
+        assert!(is_internal_url("http://billing.prod.svc.cluster.local/pay"));
+        assert!(is_internal_url("https://internal.example.com/hook"));
+
+        // External / lookalike hosts must NOT receive internal trace headers
+        assert!(!is_internal_url("https://api.external-vendor.com/webhook"));
+        assert!(!is_internal_url("https://evil-cron-agent.com/steal"));
+        assert!(!is_internal_url("https://notsvc.cluster.local/steal"));
+        assert!(!is_internal_url("not-a-valid-url"));
+    }
 }
