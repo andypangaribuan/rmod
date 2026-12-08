@@ -34,7 +34,7 @@ fn max_body_size() -> usize {
 }
 
 fn cached_hostname() -> &'static str {
-    HOSTNAME.get_or_init(|| whoami::fallible::hostname().unwrap_or_else(|_| "unknown".to_string()))
+    HOSTNAME.get_or_init(|| hostname::get().map(|h| h.to_string_lossy().into_owned()).unwrap_or_else(|_| "unknown".to_string()))
 }
 
 pub type FuseResult = Result<(StatusCode, Arc<dyn Any + Send + Sync>), (StatusCode, Arc<dyn Any + Send + Sync>)>;
