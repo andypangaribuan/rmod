@@ -609,7 +609,7 @@ async fn flush_batch(
     // Connect if client is not connected
     if client.is_none() {
         if target_url.starts_with("https://") {
-            let _ = crate::rustls::crypto::ring::default_provider().install_default();
+            let _ = crate::rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
 
         match crate::util::grpc_client::connect(target_url).await {

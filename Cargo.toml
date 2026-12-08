@@ -25,7 +25,7 @@ aes-gcm = "0.10.3"
 rust_decimal = { version = "1.43.0", features = ["db-postgres", "serde-with-str"] }
 rust_decimal_macros = "1.40.0"
 reqwest = { version = "0.13.5", features = ["json"] }
-rustls = { version = "0.23.48", features = ["ring"] }
+rustls = { version = "0.23.48", features = ["aws_lc_rs", "ring"] }
 tonic = { version = "0.12.3", features = ["transport", "tls", "tls-roots", "tls-native-roots"] }
 prost = "0.13.3"
 http = "1.6.0"
