@@ -195,7 +195,10 @@ pub fn warn<T: serde::Serialize>(action_name: &str, payload: T) {
 }
 
 pub fn error<T: serde::Serialize>(action_name: &str, payload: T) {
-    custom_log("ERROR", action_name, payload);
+    let payload_json = serde_json::to_string(&payload).unwrap_or_default();
+    if let Some(entry) = new_log_entry("ERROR", action_name, 0, 500, payload_json) {
+        push_log(entry);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
