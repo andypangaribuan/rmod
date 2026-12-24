@@ -5,51 +5,349 @@
 # This product is protected by copyright and distributed under
 # licenses restricting copying, distribution and decompilation.
 
-shopt -s expand_aliases
-source ~/.bash_aliases 2> /dev/null
+shopt -s expand_aliases 2>/dev/null || true
+source ~/.bash_aliases 2> /dev/null || true
 [ -f .task.env ] && { set -a; . ./.task.env; set +a; }
 
+UPLOAD_REPO="andypangaribuan/rmod"
 
 
 function main {
   local options=(
+    "# develop"
     "check      check the code with cargo check, build, clippy and fmt"
     "clean      clean the project"
     "test       do cargo test"
     "rmd        remove unused directories"
     "udeps      show unused dependencies"
     "spell      run cspell to check the project words"
-    ""
-    "shell      open devbox shell"
+    "# release"
+    "upload     save repo (sq git -s) if needed, pick next version, check, test, push & publish GitHub release   [opt]: --dry-run"
+    "# environment"
+    "shell      open devbox shell   [opt]: --fresh"
   )
 
-  local selected=$(sq choose "$1" "options: " "${options[@]}")
+  local selected="${1:-}"
+  if [[ -z "$selected" ]]; then
+    selected=$(sq choose "$selected" "options: " "${options[@]}")
+  fi
   [[ -z "$selected" ]] && return 0
 
   case "$selected" in
-    check) cargo check; cargo build; cargo clippy && cargo fmt --check ;;
-    clean) cargo clean ;;
-    test)  cargo test -q -- --test-threads=1 ;;
-    rmd)   rm -rf .cargo .devbox .rustup debug target test-debug ;;
-    udeps) cargo +nightly udeps ;;
-    spell) spell-rs ;;
-
-    generate) __generate ;;
-    start)    __start ;;
-    dev)      __dev ;;
-    down)     __down ;;
-    kill)     __kill ;;
-    sync)     __sync ;;
-    shell)    __shell ;;
-
-    *) echo "unknown option: $selected"; exit ;;
+    check)  __run_devbox sh -c 'cargo check && cargo build && cargo clippy --all-targets -- -D warnings && cargo fmt --check' ;;
+    clean)  __run_devbox cargo clean ;;
+    test)   __run_devbox cargo test -q -- --test-threads=1 ;;
+    rmd)    rm -rf .cargo .devbox .rustup debug target test-debug ;;
+    udeps)
+      __run_devbox sh -c 'rustup toolchain list | grep -q "^nightly" || rustup toolchain install nightly --profile minimal' || exit 1
+      __run_devbox cargo +nightly udeps
+      ;;
+    spell)  spell-rs ;;
+    upload) __upload "${2:-}" ;;
+    shell)  __shell "${2:-}" ;;
+    *)      echo "unknown option: $selected"; exit 1 ;;
   esac
 }
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# task upload: save repo (sq git -s) if needed, then create a GitHub release for andypangaribuan/rmod
+# ---------------------------------------------------------------------------------------------------------------------
+
+# curl with the GitHub token on stdin (-K -) so it never appears in the process list.
+function __gh {
+  printf 'header = "Authorization: Bearer %s"\n' "$__GH_TOKEN" | curl -sS -K - \
+    -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$@"
+}
+
+# __gh_call METHOD URL [curl args...] -> $__GH_STATUS (HTTP code) and $__GH_BODY
+function __gh_call {
+  local method="$1" url="$2" out
+  shift 2
+  if ! out=$(__gh -X "$method" -w $'\n%{http_code}' "$@" "$url"); then
+    __GH_STATUS="000"
+    __GH_BODY="$out"
+    return 1
+  fi
+  __GH_STATUS="${out##*$'\n'}"
+  __GH_BODY="${out%$'\n'*}"
+}
+
+# Extract a top-level JSON field from $__GH_BODY (cross-platform: jq, python3, or macOS plutil)
+function __json {
+  local field="$1"
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "$field" 'if type == "array" then (.[0][$k] // empty) else (.[$k] // empty) end' 2>/dev/null <<< "$__GH_BODY"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+    if isinstance(d, list):
+        d = d[0] if d else {}
+    v=d.get(sys.argv[1],"") if isinstance(d, dict) else ""
+    if v is not None: print(v)
+except Exception:
+    pass' "$field" <<< "$__GH_BODY"
+  elif command -v plutil >/dev/null 2>&1; then
+    plutil -extract "$field" raw -o - - 2>/dev/null <<< "$__GH_BODY"
+  else
+    echo ""
+  fi
+}
+
+# 0 when SemVer $1 > $2 (X.Y.Z compared numerically)
+function __ver_gt {
+  local IFS=.
+  local a=($1) b=($2) i
+  for i in 0 1 2; do
+    (( 10#${a[i]:-0} > 10#${b[i]:-0} )) && return 0
+    (( 10#${a[i]:-0} < 10#${b[i]:-0} )) && return 1
+  done
+  return 1
+}
+
+function __cargo_version {
+  awk '
+    /^\[package\]/ { in_pkg=1; next }
+    /^\[/          { in_pkg=0 }
+    in_pkg && /^version[[:space:]]*=[[:space:]]*"/ {
+      gsub(/^version[[:space:]]*=[[:space:]]*"/, "")
+      gsub(/".*$/, "")
+      print
+      exit
+    }
+  ' Cargo.toml
+}
+
+function __set_cargo_version {
+  local new_ver="$1" tmp
+  tmp=$(mktemp)
+  awk -v v="$new_ver" '
+    /^\[package\]/ { in_pkg=1; print; next }
+    /^\[/          { in_pkg=0; print; next }
+    in_pkg && !done && /^version[[:space:]]*=[[:space:]]*"[^"]+"/ {
+      sub(/"[^"]+"/, "\"" v "\"")
+      done=1
+    }
+    { print }
+  ' Cargo.toml > "$tmp" && mv "$tmp" Cargo.toml
+}
+
+function __upload {
+  local dry_run=""
+  [[ "${1:-}" == "--dry-run" ]] && dry_run=1
+  local api="${GITHUB_API_URL:-https://api.github.com}/repos/${UPLOAD_REPO}"
+
+  local tool
+  for tool in git curl devbox; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "❌ $tool not found"; return 1; }
+  done
+  if ! command -v jq >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1 && ! command -v plutil >/dev/null 2>&1; then
+    echo "❌ one of jq, python3, or plutil is required to parse GitHub API responses"
+    return 1
+  fi
+
+  # 1. Save uncommitted changes via `sq git -s` if needed, then verify git sync
+  if [[ -n "$(git status --porcelain)" ]]; then
+    if [[ -n "$dry_run" ]]; then
+      echo "⚠️  uncommitted changes detected (dry run: would run 'sq git -s' first):"
+      git status --short | sed 's/^/   /'
+    else
+      echo "💾 Uncommitted changes detected — running 'sq git -s' to save and push first..."
+      if ! command -v sq >/dev/null 2>&1; then
+        echo "❌ sq not found: commit and push your changes manually first"
+        git status --short | sed 's/^/   /'
+        return 1
+      fi
+      sq git -s || { echo "❌ 'sq git -s' failed: release aborted"; return 1; }
+      if [[ -n "$(git status --porcelain)" ]]; then
+        echo "❌ working tree still has uncommitted changes after 'sq git -s': release aborted"
+        git status --short | sed 's/^/   /'
+        return 1
+      fi
+    fi
+  fi
+
+  git fetch -q origin || { echo "❌ git fetch failed"; return 1; }
+  local branch upstream counts behind ahead
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) \
+    || { echo "❌ $branch has no upstream branch: push it first"; return 1; }
+  counts=$(git rev-list --left-right --count "${upstream}...HEAD")
+  behind=${counts%%[[:space:]]*}
+  ahead=${counts##*[[:space:]]}
+  if (( behind > 0 )); then
+    echo "❌ $branch is $behind commit(s) behind $upstream: pull first (sq git -p)"
+    return 1
+  fi
+
+  # 2. GitHub token via $GITHUB_TOKEN or git credential helper
+  __GH_TOKEN="${GITHUB_TOKEN:-}"
+  if [[ -z "$__GH_TOKEN" ]]; then
+    __GH_TOKEN=$(printf 'protocol=https\nhost=github.com\npath=%s.git\n\n' "$UPLOAD_REPO" \
+      | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | sed -n 's/^password=//p')
+  fi
+  if [[ -z "$__GH_TOKEN" ]]; then
+    echo "❌ no GitHub token: set GITHUB_TOKEN, or push once so git's credential helper stores yours"
+    return 1
+  fi
+  __gh_call GET "$api"
+  if [[ "$__GH_STATUS" != 200 ]]; then
+    echo "❌ GitHub refused the token (HTTP $__GH_STATUS): $(__json message)"
+    return 1
+  fi
+
+  # 3. Inspect latest release (fallback to latest GitHub tag if no release object yet) & Cargo.toml version
+  local latest="" latest_src="release" current recommended major minor patch version
+  __gh_call GET "$api/releases/latest"
+  case "$__GH_STATUS" in
+    200) latest=$(__json tag_name); latest="${latest#v}" ;;
+    404)
+      __gh_call GET "$api/tags?per_page=1"
+      if [[ "$__GH_STATUS" == 200 ]]; then
+        latest=$(__json name)
+        latest="${latest#v}"
+        [[ -n "$latest" ]] && latest_src="tag"
+      fi
+      ;;
+    *) echo "❌ cannot read the latest release (HTTP $__GH_STATUS): $(__json message)"; return 1 ;;
+  esac
+
+  current=$(__cargo_version)
+  [[ -n "$current" ]] || { echo "❌ package version not found in Cargo.toml"; return 1; }
+  if [[ -z "$latest" ]] || __ver_gt "$current" "$latest"; then
+    recommended="$current"
+  else
+    IFS=. read -r major minor patch <<< "$latest"
+    recommended="${major}.${minor}.$(( 10#${patch:-0} + 1 ))"
+  fi
+
+  echo
+  echo "  repository         ${UPLOAD_REPO}"
+  echo "  latest on github   ${latest:+v}${latest:-(no release yet)}${latest:+ ($latest_src)}"
+  echo "  Cargo.toml         ${current}"
+  echo "  recommended        ${recommended}"
+  echo
+  read -r -p "version [$recommended]: " version
+  version="${version:-$recommended}"
+  version="${version#v}"
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "❌ $version is not a valid SemVer like 1.0.42"
+    return 1
+  fi
+  if [[ -n "$latest" ]] && ! __ver_gt "$version" "$latest"; then
+    echo "❌ $version must be newer than the latest version v$latest"
+    return 1
+  fi
+  __gh_call GET "$api/git/ref/tags/v$version"
+  if [[ "$__GH_STATUS" != 404 ]]; then
+    echo "❌ tag v$version already exists on GitHub"
+    return 1
+  fi
+
+  # 4. Show release plan and confirm once
+  local bump="" push="" n=1
+  [[ "$version" != "$current" ]] && bump=1
+  (( ahead > 0 )) && push=1
+
+  echo
+  echo "plan for v$version:"
+  if [[ -n "$bump" ]]; then
+    echo "  $n. bump Cargo.toml version: $current → $version"
+    n=$((n + 1))
+  fi
+  echo "  $n. run check (cargo check, build, clippy -D warnings, fmt --check) and test"
+  n=$((n + 1))
+  if [[ -n "$bump" ]]; then
+    echo "  $n. commit \"release v$version\" (Cargo.toml) and push $branch to ${upstream%%/*}"
+    n=$((n + 1))
+  elif [[ -n "$push" ]]; then
+    echo "  $n. push $branch to ${upstream%%/*}"
+    n=$((n + 1))
+  fi
+  echo "  $n. create & publish GitHub release v$version (with auto-generated release notes)"
+  echo
+
+  if [[ -n "$dry_run" ]]; then
+    echo "dry run: nothing changed"
+    return 0
+  fi
+
+  local answer
+  read -r -p "publish v$version? [y/N] " answer
+  [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "cancelled: nothing changed"; return 0; }
+
+  # 5. Bump version + run verification before committing/pushing
+  if [[ -n "$bump" ]]; then
+    __set_cargo_version "$version" || { echo "❌ failed to update Cargo.toml"; return 1; }
+    if [[ "$(__cargo_version)" != "$version" ]]; then
+      echo "❌ could not verify updated version in Cargo.toml"
+      return 1
+    fi
+    echo "✅ Cargo.toml version = $version"
+  fi
+
+  echo "🔍 Running check & test before release..."
+  if ! ( main check && main test ); then
+    echo "❌ check/test failed: nothing was committed, pushed, or released"
+    echo "   to undo local version bump: git checkout -- Cargo.toml"
+    return 1
+  fi
+
+  # 6. Commit & push
+  if [[ -n "$(git status --porcelain -- Cargo.toml)" ]]; then
+    git commit -q -m "release v$version" -- Cargo.toml || { echo "❌ git commit failed"; return 1; }
+    echo "✅ committed \"release v$version\""
+    push=1
+  fi
+  if [[ -n "$push" ]]; then
+    git push -q || { echo "❌ git push failed: release was not created (run task upload again after fixing it)"; return 1; }
+    echo "✅ pushed $branch"
+  fi
+
+  local sha
+  sha=$(git rev-parse HEAD)
+
+  # 7. Create & publish GitHub release
+  __gh_call POST "$api/releases" -H 'Content-Type: application/json' \
+    -d "{\"tag_name\":\"v$version\",\"target_commitish\":\"$sha\",\"name\":\"v$version\",\"draft\":false,\"prerelease\":false,\"make_latest\":\"true\",\"generate_release_notes\":true}"
+  if [[ "$__GH_STATUS" != 201 ]]; then
+    echo "❌ could not create GitHub release (HTTP $__GH_STATUS): $(__json message)"
+    return 1
+  fi
+
+  git fetch -q --tags origin
+  echo
+  echo "🎉 published v$version: $(__json html_url)"
+  echo
+  echo "   Use in Cargo.toml:"
+  echo "   rmod = { git = \"https://github.com/${UPLOAD_REPO}\", tag = \"v${version}\" }"
+}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Devbox Rust 1.100.0 helpers
+# ---------------------------------------------------------------------------------------------------------------------
+
+function __run_devbox {
+  local root_dir
+  root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+  if [[ "${DEVBOX_SHELL_ENABLED:-}" == "1" ]]; then
+    (cd "${root_dir}" && "$@")
+  else
+    local cmd="" arg
+    for arg in "$@"; do
+      cmd+=" $(printf '%q' "$arg")"
+    done
+    DEVBOX_PROJECT_CWD="${root_dir}" devbox run --config ~/.devbox/global/rust-1.100/devbox.json -- \
+      bash -c "cd $(printf '%q' "${root_dir}") &&${cmd}"
+  fi
+}
+
 
 function __shell {
-  if [ "$DEVBOX_SHELL_ENABLED" = "1" ]; then
+  if [[ "${DEVBOX_SHELL_ENABLED:-}" == "1" ]]; then
     echo "ℹ️  You are already in an active Devbox shell."
     return 0
   fi
@@ -76,13 +374,31 @@ function __shell {
     echo "✅ Verified Nix daemon is running."
   fi
 
+  local user_home="$HOME"
   if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
-    local user_home
     user_home=$(eval echo "~${SUDO_USER}")
+  fi
+
+  if [[ "${1:-}" == "--fresh" ]]; then
+    __reset_global_rust "${user_home}/.devbox/global/rust-1.100" || return 1
+  fi
+
+  if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
     sudo -u "$SUDO_USER" -H env DEVBOX_PROJECT_CWD="$PWD" devbox shell --config "${user_home}/.devbox/global/rust-1.100/devbox.json"
   else
     DEVBOX_PROJECT_CWD="$PWD" devbox shell --config ~/.devbox/global/rust-1.100/devbox.json
   fi
+}
+
+
+function __reset_global_rust {
+  local rust_dir="$1" answer
+  echo "⚠️  --fresh deletes these directories, shared by every project that uses this Devbox:"
+  echo "   ${rust_dir}/.cargo"
+  echo "   ${rust_dir}/.rustup"
+  read -r -p "delete them and download Rust again? [y/N] " answer
+  [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "cancelled: nothing deleted"; return 1; }
+  rm -rf "${rust_dir}/.cargo" "${rust_dir}/.rustup"
 }
 
 
@@ -140,7 +456,6 @@ function __start_nix_daemon {
 
   return 1
 }
-
 
 
 main "$@"
