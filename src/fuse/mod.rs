@@ -14,3 +14,7 @@ pub use _fuse::*;
 
 pub mod fuse_grpc;
 pub use fuse_grpc::*;
+
+pub mod fuse_stream;
+pub use fuse_stream as stream;
+pub use fuse_stream::{StreamConfig, StreamContext, StreamLogDecision};

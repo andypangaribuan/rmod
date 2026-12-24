@@ -29,6 +29,7 @@ rustls = { version = "0.23.48", features = ["aws_lc_rs", "ring"] }
 tonic = { version = "0.12.3", features = ["transport", "tls", "tls-roots", "tls-native-roots"] }
 prost = "0.13.3"
 http = "1.6.0"
+http-body = "1.0.1"
 bytes = "1.12.2"
 http-body-util = "0.1.5"
 tonic-health = "0.12.3"

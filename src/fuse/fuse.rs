@@ -33,7 +33,7 @@ fn max_body_size() -> usize {
         .get_or_init(|| std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024))
 }
 
-fn cached_hostname() -> &'static str {
+pub(crate) fn cached_hostname() -> &'static str {
     HOSTNAME.get_or_init(|| hostname::get().map(|h| h.to_string_lossy().into_owned()).unwrap_or_else(|_| "unknown".to_string()))
 }
 
@@ -82,8 +82,8 @@ macro_rules! endpoints_inner {
     };
 }
 
-mod r_context_client_ip;
-pub use r_context_client_ip::set_trusted_proxies;
+pub(crate) mod r_context_client_ip;
+pub use r_context_client_ip::{is_trusted_proxy_ip, set_trusted_proxies};
 
 /// Explicit HTML response wrapper so `Fuse` never auto-sniffs arbitrary `String` responses as HTML.
 #[derive(Clone, Debug)]
@@ -115,7 +115,7 @@ impl FuseResSource {
 }
 
 pub struct Fuse {
-    router: Router,
+    pub(crate) router: Router,
 }
 
 pub struct FuseRContext {

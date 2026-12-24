@@ -103,6 +103,14 @@ pub fn set_partner_uid(partner_uid: impl Into<String>) {
     });
 }
 
+/// Override the service_name for the active request context (e.g., per-domain proxy routing).
+pub fn set_service_name(service_name: impl Into<String>) {
+    let name = service_name.into();
+    let _ = LOG_CTX.try_with(|ctx| {
+        ctx.borrow_mut().service_name = name;
+    });
+}
+
 /// Push a log entry asynchronously into the background buffer.
 pub fn push_log(entry: LogEntryRequest) {
     if let Some(sender) = LOG_SENDER.get() {
