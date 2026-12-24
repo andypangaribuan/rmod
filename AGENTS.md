@@ -67,7 +67,7 @@ These behaviors are deliberate production design choices. Do not alter them unle
 - **Do NOT major-bump without explicit coordination across all consumers:**
   - `sqlx` (`0.8.x`) — re-exported via `extern crate rmod as sqlx`
   - `tonic` / `tonic-health` (`0.12.x`) and `prost` (`0.13.x`) — coupled to `src/fuse/fuse_grpc.rs` (`BoxBody`) and pre-generated `src/grc/*.rs` files
-  - `askama` (`0.15.x`) — re-exported into downstream HTML template crates
+  - `askama` (`0.16.x`) — re-exported into downstream HTML template crates
 - Semver-compatible patch/minor updates and internal-only crate bumps are safe once `task check && task test` pass.
 
 ---

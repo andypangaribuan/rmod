@@ -45,7 +45,7 @@ Before upgrading crates in `Cargo.toml`, classify each crate:
 - **Tier 4 — Breaking re-exports (DO NOT bump without explicit user approval & coordinated downstream migration):**
   - `sqlx` (`0.8.x` → `0.9.x`): re-exported via `extern crate rmod as sqlx` in all downstream services.
   - `tonic` / `tonic-health` (`0.12.x` → `0.13+`) & `prost` (`0.13.x` → `0.14+`): removes `tonic::body::BoxBody` (breaks `src/fuse/fuse_grpc.rs`) and requires regenerating all `grc_*.rs` files in `rmod`, `clog-v3`, `asset-price-service`, and `partner-api`.
-  - `askama` (`0.15.x` → `0.16+`): breaks template syntax/macros in `partner-console` and `partner-dashboard`.
+  - `askama` (`0.16.x` → `0.17+`): re-exported into every project with HTML templates (`partner-console`, `partner-dashboard`, `rmod-console`, `bastiq/console`, `bastiq/proxy`, `supervise/web`); build all of them before bumping. (`0.15.6` → `0.16.1` needed no template or code changes.)
 
 ### Special Deprecation Checks
 - Never switch back to deprecated `rustls::crypto::ring::default_provider()` (deprecated in `rustls 0.23.48`); always use `rustls::crypto::aws_lc_rs::default_provider()`. Keep `"ring"` enabled in `rustls` features for backwards compatibility.
