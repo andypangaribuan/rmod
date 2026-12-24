@@ -259,7 +259,7 @@ function __upload {
   echo "  $n. run check (cargo check, build, clippy -D warnings, fmt --check) and test"
   n=$((n + 1))
   if [[ -n "$bump" ]]; then
-    echo "  $n. commit \"release v$version\" (Cargo.toml) and push $branch to ${upstream%%/*}"
+    echo "  $n. save & push \"release v$version\" (Cargo.toml) via 'sq git -s'"
     n=$((n + 1))
   elif [[ -n "$push" ]]; then
     echo "  $n. push $branch to ${upstream%%/*}"
@@ -294,11 +294,16 @@ function __upload {
     return 1
   fi
 
-  # 6. Commit & push
+  # 6. Save & push bumped Cargo.toml via `sq git -s` (fallback to git commit/push if sq unavailable)
   if [[ -n "$(git status --porcelain -- Cargo.toml)" ]]; then
-    git commit -q -m "release v$version" -- Cargo.toml || { echo "❌ git commit failed"; return 1; }
-    echo "✅ committed \"release v$version\""
-    push=1
+    if command -v sq >/dev/null 2>&1; then
+      sq git -s "release v$version" -- Cargo.toml || { echo "❌ 'sq git -s' failed: release was not created"; return 1; }
+      push=""
+    else
+      git commit -q -m "release v$version" -- Cargo.toml || { echo "❌ git commit failed"; return 1; }
+      echo "✅ committed \"release v$version\""
+      push=1
+    fi
   fi
   if [[ -n "$push" ]]; then
     git push -q || { echo "❌ git push failed: release was not created (run task upload again after fixing it)"; return 1; }
