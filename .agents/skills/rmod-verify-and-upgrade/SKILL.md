@@ -43,7 +43,7 @@ Before upgrading crates in `Cargo.toml`, classify each crate:
 - **Tier 3 — Internal-only RustCrypto generation (requires internal edits in `crypto.rs`, `jwt.rs`, `pg_lock.rs`):**
   `sha2`, `hmac`, `aes-gcm`, `argon2` — upgrade together as a group when migrating to newer `digest`/`aead` traits. The fixed values from `v1.0.43` in the crypto, JWT and lock-key tests must keep passing unchanged: they prove that stored passwords, secrets, tokens and shared locks still work.
 - **Tier 4 — Breaking re-exports (DO NOT bump without explicit user approval & coordinated downstream migration):**
-  - `sqlx` (`0.8.x` → `0.9.x`): re-exported via `extern crate rmod as sqlx` in all downstream services.
+  - `sqlx` (`0.9.x` → `0.10+`): re-exported via `extern crate rmod as sqlx` in all downstream services. (`0.8.6` → `0.9.1`: SQL text built at runtime and passed directly to `sqlx::query*` no longer compiles; `sqlx::QueryBuilder` works with both versions. One line each in `clog-v3`, `bastiq/console`, `supervise/engine` and `supervise/web`.)
   - `tonic` / `tonic-health` (`0.12.x` → `0.13+`) & `prost` (`0.13.x` → `0.14+`): removes `tonic::body::BoxBody` (breaks `src/fuse/fuse_grpc.rs`) and requires regenerating all `grc_*.rs` files in `rmod`, `clog-v3`, `asset-price-service`, and `partner-api`.
   - `askama` (`0.16.x` → `0.17+`): re-exported into every project with HTML templates (`partner-console`, `partner-dashboard`, `rmod-console`, `bastiq/console`, `bastiq/proxy`, `supervise/web`); build all of them before bumping. (`0.15.6` → `0.16.1` needed no template or code changes.)
 

@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 chrono = { version = "0.4.46", features = ["serde"] }
-sqlx = { version = "0.8.6", features = ["runtime-tokio-rustls", "postgres", "macros", "rust_decimal", "chrono"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "macros", "rust_decimal", "chrono"] }
 tokio = { version = "1.55.0", features = ["full", "macros", "rt-multi-thread"] }
 tower = "0.5.3"
 axum = "0.8.9"

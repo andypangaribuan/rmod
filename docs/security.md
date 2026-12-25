@@ -15,14 +15,19 @@ This document describes the security controls built into `rmod` and how downstre
   - Soft-delete filters always wrap user conditions as `WHERE deleted_at IS NULL AND (<condition>)` so `OR` clauses in user conditions cannot bypass soft-delete filtering.
 - **Argument encoding integrity (`src/db/args.rs`):**
   - `PgArgs::build_inner()` propagates encode errors (`Result<PgArguments, sqlx::Error>`) instead of silently skipping failed binds and shifting `$N` placeholders.
+- **SQL text built at runtime (`src/db/exec.rs`, `src/db/fetch.rs`):**
+  - Since `sqlx 0.9`, `sqlx::query*` only accepts fixed SQL text. The `rmod::db` functions still accept any text because they wrap it in `AssertSqlSafe`, so sqlx does not check it: never put user input into the SQL text, always pass it through `args![...]`.
+  - Code that calls `sqlx` directly with SQL text built at runtime uses `sqlx::QueryBuilder`.
 - **Sensitive query argument redaction (`src/db/args.rs`):**
   - Pass `db::args_opt().redact_log()` on queries handling passwords, secrets, or tokens so `clog` records `["[REDACTED]"]` instead of raw bind values.
 - **Tenant pool isolation (`src/store/db_store.rs`):**
   - Missing DB pool keys return an explicit error instead of falling back to DB #1.
 - **Optional TLS (`src/config/model.rs`, `src/config/app_config.rs`, `src/lock/redis_lock.rs`):**
   - `DbConfig.ssl_mode`: optional (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`). `None` or empty preserves `sqlx` defaults.
-  - `DbConfig.ssl_root_cert`: optional CA certificate file path (e.g., GCP Cloud SQL `server-ca.pem`).
+  - `DbConfig.ssl_root_cert`: optional CA certificate file path (e.g., GCP Cloud SQL `server-ca.pem`). Since `sqlx 0.9`, each pool reads this file only once: restart the service after replacing the file.
   - `RedisLockConfig.use_tls`: optional `bool` (`Some(true)` enables verified Rustls TLS via `TcpTls` with `insecure: false`).
+- **Never set `PGHOSTADDR` in a service:**
+  - Since `sqlx 0.9`, this environment variable replaces the server address of every PostgreSQL pool (main, partner and lock databases), whatever `DbConfig.host` says.
 
 ---
 

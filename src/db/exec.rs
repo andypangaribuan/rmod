@@ -13,6 +13,7 @@ use super::{
     function::{replace_table_name, validate_opt_table_name, validate_sql_identifier},
 };
 use crate::store;
+use sqlx::AssertSqlSafe;
 
 fn build_update_sql<T>(table: &str, set: &str, condition: &str, args: &PgArgs<T>) -> Result<String, sqlx::Error> {
     validate_opt_table_name(args.opt.as_ref())?;
@@ -47,7 +48,7 @@ pub async fn update<T>(table: &str, set: &str, condition: &str, args: PgArgs<T>)
     super::function::log_db_update(None, &sql_log, args_opt, redact, async move {
         let pool = store::try_db()?;
         let inner_args = args.build_inner()?;
-        sqlx::query_with(&sql, inner_args).execute(pool).await
+        sqlx::query_with(AssertSqlSafe(sql), inner_args).execute(pool).await
     })
     .await
 }
@@ -68,7 +69,7 @@ pub async fn update_on<T>(
     super::function::log_db_update(Some(key), &sql_log, args_opt, redact, async move {
         let pool = store::try_db_on(key)?;
         let inner_args = args.build_inner()?;
-        sqlx::query_with(&sql, inner_args).execute(pool).await
+        sqlx::query_with(AssertSqlSafe(sql), inner_args).execute(pool).await
     })
     .await
 }
@@ -90,7 +91,7 @@ pub async fn tx_update<T>(
         let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_with(&sql, inner_args).execute(&mut **inner_tx).await
+        sqlx::query_with(AssertSqlSafe(sql), inner_args).execute(&mut **inner_tx).await
     })
     .await
 }
@@ -106,7 +107,7 @@ pub async fn execute<T>(sql: &str, args: PgArgs<T>) -> Result<sqlx::postgres::Pg
     super::function::log_db_execute(None, &sql_log, args_opt, redact, async move {
         let pool = store::try_db()?;
         let inner_args = args.build_inner()?;
-        sqlx::query_with(&sql_query, inner_args).execute(pool).await
+        sqlx::query_with(AssertSqlSafe(sql_query), inner_args).execute(pool).await
     })
     .await
 }
@@ -122,7 +123,7 @@ pub async fn execute_on<T>(key: &str, sql: &str, args: PgArgs<T>) -> Result<sqlx
     super::function::log_db_execute(Some(key), &sql_log, args_opt, redact, async move {
         let pool = store::try_db_on(key)?;
         let inner_args = args.build_inner()?;
-        sqlx::query_with(&sql_query, inner_args).execute(pool).await
+        sqlx::query_with(AssertSqlSafe(sql_query), inner_args).execute(pool).await
     })
     .await
 }
@@ -138,7 +139,7 @@ pub async fn tx_execute<T>(tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<sqlx::
         let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_with(&sql_query, inner_args).execute(&mut **inner_tx).await
+        sqlx::query_with(AssertSqlSafe(sql_query), inner_args).execute(&mut **inner_tx).await
     })
     .await
 }

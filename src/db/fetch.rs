@@ -11,6 +11,7 @@
 use crate::store;
 
 use super::{PgArgs, Tx, function::validate_opt_table_name};
+use sqlx::AssertSqlSafe;
 pub use sqlx::FromRow;
 
 /// Executes a query using the first initialized database pool and returns exactly one row.
@@ -27,13 +28,13 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate.as_ref())
             && !validate(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         res.ok_or(sqlx::Error::RowNotFound)
@@ -55,13 +56,13 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate.as_ref())
             && !validate(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         res.ok_or(sqlx::Error::RowNotFound)
@@ -81,7 +82,7 @@ where
         let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_as_with(sql, inner_args).fetch_one(&mut **inner_tx).await
+        sqlx::query_as_with(AssertSqlSafe(sql), inner_args).fetch_one(&mut **inner_tx).await
     })
     .await
 }
@@ -100,13 +101,13 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate.as_ref())
             && !validate(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         Ok(res)
@@ -128,13 +129,13 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_all(pool).await?;
 
         if use_read
             && let Some(validate_all) = args.opt.as_ref().and_then(|o| o.validate_all.as_ref())
             && !validate_all(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_all(write_pool).await?;
         }
 
         Ok(res)
@@ -156,13 +157,13 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate.as_ref())
             && !validate(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         Ok(res)
@@ -184,13 +185,13 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_all(pool).await?;
 
         if use_read
             && let Some(validate_all) = args.opt.as_ref().and_then(|o| o.validate_all.as_ref())
             && !validate_all(&res)
         {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_all(write_pool).await?;
         }
 
         Ok(res)
@@ -210,7 +211,7 @@ where
         let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_as_with(sql, inner_args).fetch_optional(&mut **inner_tx).await
+        sqlx::query_as_with(AssertSqlSafe(sql), inner_args).fetch_optional(&mut **inner_tx).await
     })
     .await
 }
@@ -227,7 +228,7 @@ where
         let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_as_with(sql, inner_args).fetch_all(&mut **inner_tx).await
+        sqlx::query_as_with(AssertSqlSafe(sql), inner_args).fetch_all(&mut **inner_tx).await
     })
     .await
 }
@@ -242,13 +243,13 @@ pub async fn count<T>(sql: &str, args: PgArgs<T>) -> Result<i64, sqlx::Error> {
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res: i64 = sqlx::query_scalar_with(sql, args.build_inner()?).fetch_one(pool).await?;
+        let mut res: i64 = sqlx::query_scalar_with(AssertSqlSafe(sql), args.build_inner()?).fetch_one(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate_count.as_ref())
             && !validate(res)
         {
-            res = sqlx::query_scalar_with(sql, args.build_inner()?).fetch_one(write_pool).await?;
+            res = sqlx::query_scalar_with(AssertSqlSafe(sql), args.build_inner()?).fetch_one(write_pool).await?;
         }
 
         Ok(res)
@@ -266,13 +267,13 @@ pub async fn count_on<T>(key: &str, sql: &str, args: PgArgs<T>) -> Result<i64, s
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res: i64 = sqlx::query_scalar_with(sql, args.build_inner()?).fetch_one(pool).await?;
+        let mut res: i64 = sqlx::query_scalar_with(AssertSqlSafe(sql), args.build_inner()?).fetch_one(pool).await?;
 
         if use_read
             && let Some(validate) = args.opt.as_ref().and_then(|o| o.validate_count.as_ref())
             && !validate(res)
         {
-            res = sqlx::query_scalar_with(sql, args.build_inner()?).fetch_one(write_pool).await?;
+            res = sqlx::query_scalar_with(AssertSqlSafe(sql), args.build_inner()?).fetch_one(write_pool).await?;
         }
 
         Ok(res)
@@ -289,7 +290,7 @@ pub async fn tx_count<T>(tx: &Tx, sql: &str, args: PgArgs<T>) -> Result<i64, sql
         let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_scalar_with(sql, inner_args).fetch_one(&mut **inner_tx).await
+        sqlx::query_scalar_with(AssertSqlSafe(sql), inner_args).fetch_one(&mut **inner_tx).await
     })
     .await
 }
@@ -307,10 +308,10 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read && res.is_none() {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         res.ok_or(sqlx::Error::RowNotFound)
@@ -331,10 +332,10 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(pool).await?;
 
         if use_read && res.is_none() {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_optional(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_optional(write_pool).await?;
         }
 
         res.ok_or(sqlx::Error::RowNotFound)
@@ -355,10 +356,10 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_all(pool).await?;
 
         if use_read && res.is_empty() {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_all(write_pool).await?;
         }
 
         Ok(res)
@@ -379,10 +380,10 @@ where
         let use_read = !args.is_force_rw() && read_pool.is_some();
         let pool = if use_read { read_pool.unwrap() } else { write_pool };
 
-        let mut res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(pool).await?;
+        let mut res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_all(pool).await?;
 
         if use_read && res.is_empty() {
-            res = sqlx::query_as_with(sql, args.build_inner()?).fetch_all(write_pool).await?;
+            res = sqlx::query_as_with(AssertSqlSafe(sql), args.build_inner()?).fetch_all(write_pool).await?;
         }
 
         Ok(res)
@@ -402,7 +403,7 @@ where
         let inner_args = args.build_inner()?;
         let mut lock = tx.inner.lock().await;
         let inner_tx = lock.as_mut().ok_or_else(|| sqlx::Error::Protocol("Transaction already committed or rolled back".into()))?;
-        sqlx::query_as_with(sql, inner_args).fetch_one(&mut **inner_tx).await
+        sqlx::query_as_with(AssertSqlSafe(sql), inner_args).fetch_one(&mut **inner_tx).await
     })
     .await
 }
