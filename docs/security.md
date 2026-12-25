@@ -66,7 +66,7 @@ This document describes the security controls built into `rmod` and how downstre
 ## 4. Cryptography, Passwords & JWT
 
 - **AEAD encryption (`src/util/crypto.rs`):**
-  - Use `encrypt_aead` / `decrypt_aead` (base64 key/output) or `encrypt_aead_bytes` / `decrypt_aead_bytes` (raw bytes) for all new encryption. Each encryption generates a fresh 12-byte random nonce via `OsRng` and prepends it to the AES-256-GCM ciphertext (`[nonce | ciphertext | tag]`).
+  - Use `encrypt_aead` / `decrypt_aead` (base64 key/output) or `encrypt_aead_bytes` / `decrypt_aead_bytes` (raw bytes) for all new encryption. Each encryption generates a fresh 12-byte random nonce from the OS RNG and prepends it to the AES-256-GCM ciphertext (`[nonce | ciphertext | tag]`).
   - Legacy `encrypt*` / `decrypt*` (caller-supplied IV) remain solely for backwards compatibility with existing protocols/data.
 - **Argon2id verification bounds (`src/util/crypto.rs`):**
   - `argon2id_match` strictly requires `Algorithm::Argon2id`, `Version::V0x13`, memory `8 MiB..=256 MiB` (`8192..=262144` KiB), iterations `1..=20`, and parallelism `1..=16`, blocking both weak-hash downgrades and high-memory DoS payloads.

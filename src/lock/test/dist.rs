@@ -106,6 +106,7 @@ fn test_pg_lock_sha256_deterministic_and_schema_isolated() {
     let c = hash_lock_key("public", "order:124");
 
     assert_eq!(a1, a2, "SHA-256 advisory lock keys must be deterministic");
+    assert_eq!(a1, (670077240, -2072307595), "Services on different rmod versions share these locks, so the keys must not change");
     assert_ne!(a1, b, "Different PostgreSQL schemas must produce distinct advisory lock keys");
     assert_ne!(a1, c, "Different keys must produce distinct advisory lock keys");
 }

@@ -41,7 +41,7 @@ Before upgrading crates in `Cargo.toml`, classify each crate:
 - **Tier 2 — Internal-only or stable-subset major/minor (verify `rmod` + downstream compile):**
   `base64`, `socket2`, `axum-extra` (check `CookieJar::from_headers` + `.get`), `tower-http` (must match `axum` + `tower` + `http` versions).
 - **Tier 3 — Internal-only RustCrypto generation (requires internal edits in `crypto.rs`, `jwt.rs`, `pg_lock.rs`):**
-  `sha2`, `hmac`, `aes-gcm`, `argon2` — upgrade together as a group when migrating to newer `digest`/`aead` traits.
+  `sha2`, `hmac`, `aes-gcm`, `argon2` — upgrade together as a group when migrating to newer `digest`/`aead` traits. The fixed values from `v1.0.43` in the crypto, JWT and lock-key tests must keep passing unchanged: they prove that stored passwords, secrets, tokens and shared locks still work.
 - **Tier 4 — Breaking re-exports (DO NOT bump without explicit user approval & coordinated downstream migration):**
   - `sqlx` (`0.8.x` → `0.9.x`): re-exported via `extern crate rmod as sqlx` in all downstream services.
   - `tonic` / `tonic-health` (`0.12.x` → `0.13+`) & `prost` (`0.13.x` → `0.14+`): removes `tonic::body::BoxBody` (breaks `src/fuse/fuse_grpc.rs`) and requires regenerating all `grc_*.rs` files in `rmod`, `clog-v3`, `asset-price-service`, and `partner-api`.

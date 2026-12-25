@@ -108,3 +108,11 @@ fn test_jwt_decode_with_issuer() {
     assert!(decode_with_issuer(&token, secret, "partner-console").is_ok());
     assert!(decode_with_issuer(&token, secret, "partner-dashboard").is_err());
 }
+
+#[test]
+fn test_jwt_from_v1_0_43_stays_valid() {
+    // Written by rmod v1.0.43 (hmac 0.12, sha2 0.10), expires in the year 2126
+    let token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTEiLCJpc3MiOiJwYXJ0bmVyLWNvbnNvbGUiLCJpYXQiOjE3OTgxNjU3MzcsImV4cCI6NDk1MTc2NTczN30.6mQ4qjMypq2N2cAB08kDhKgD4S0Zn7MYz3eLJ40Z6Iw";
+    let claims = decode_with_issuer(token, "stored-token-secret", "partner-console").unwrap();
+    assert_eq!((claims.sub.as_str(), claims.iat, claims.exp), ("user-1", 1798165737, 4951765737));
+}

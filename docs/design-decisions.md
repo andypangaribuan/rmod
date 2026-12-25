@@ -46,7 +46,7 @@ This document records intentional design choices in `rmod`. Treat these as delib
 
 ## ADR-006: Legacy AES-GCM Retained Alongside Randomized-Nonce AEAD
 - **Location:** `src/util/crypto.rs`
-- **Decision:** Preserve legacy deterministic-IV AES-256-GCM helpers (`encrypt`, `decrypt`, `encrypt_raw`, `decrypt_raw`, `encrypt_bytes`, `decrypt_bytes`, `encrypt_as_bytes`, `decrypt_from_bytes`) and provide `encrypt_aead*` / `decrypt_aead*` (random 12-byte `OsRng` nonce prepended to ciphertext) for new code.
+- **Decision:** Preserve legacy deterministic-IV AES-256-GCM helpers (`encrypt`, `decrypt`, `encrypt_raw`, `decrypt_raw`, `encrypt_bytes`, `decrypt_bytes`, `encrypt_as_bytes`, `decrypt_from_bytes`) and provide `encrypt_aead*` / `decrypt_aead*` (random 12-byte nonce from the OS RNG, prepended to ciphertext) for new code.
 - **Rationale:** Existing partner auth protocols and encrypted database credentials stored in production rely on `encrypt_raw` / `decrypt_raw`. Removing them would break production decryption.
 
 ---

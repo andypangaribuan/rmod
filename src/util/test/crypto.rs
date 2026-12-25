@@ -171,3 +171,24 @@ fn test_argon2id_match_rejects_downgraded_or_extreme_params() {
     let weak_mem = "$argon2id$v=19$m=1024,t=6,p=3$c29tZS1zYWx0LTEyMzQ1Ng$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     assert!(argon2id_match("pw", weak_mem).is_err());
 }
+
+/// Services keep these ciphertexts and password hashes in their databases, so data written by an older
+/// version must stay readable. The values below were written by rmod v1.0.43 (aes-gcm 0.10, argon2 0.5).
+#[test]
+fn test_data_from_v1_0_43_stays_readable() {
+    let key_b64 = STANDARD.encode("this-is-a-32-byte-secret-key-123");
+    let iv_b64 = STANDARD.encode("12-byte-iv--");
+    let data = b"stored by an older rmod version";
+
+    let legacy = "bwfrnCapm9SH5/bJO/vNGEZLA3V3tB2UKZLB7JVBs0tjKXgrtrLMYVgXTmgmV00=";
+    assert_eq!(decrypt(legacy, &key_b64, &iv_b64).unwrap(), data);
+    assert_eq!(encrypt(data, &key_b64, &iv_b64).unwrap(), legacy);
+
+    let aead = "PxZEIXoM10ZdHi+aPIjcglgs41gRHD4DmuA6RXg/FDtqy18HltDLCb63okdoeAgC2jjtwarzqb0S+JE=";
+    assert_eq!(decrypt_aead(aead, &key_b64).unwrap(), data);
+
+    let hash = "$argon2id$v=19$m=30720,t=6,p=3$c29tZS1zYWx0LTEyMzQ1Ng$WjWG+sfL2p1STK8yV+NgKMXU8qSHVk7Vvj0tBfVqri4";
+    assert!(argon2id_match("my-secret-password", hash).unwrap());
+    assert!(!argon2id_match("wrong-password", hash).unwrap());
+    assert_eq!(argon2id_hash("my-secret-password", Some(b"some-salt-123456")).unwrap(), hash);
+}

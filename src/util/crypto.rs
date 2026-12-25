@@ -14,14 +14,11 @@ mod tests;
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit, Payload},
+    aead::{Aead, Generate, KeyInit, Payload},
 };
 use argon2::{
     Algorithm, Argon2, Params, Version,
-    password_hash::{
-        PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
-        rand_core::{OsRng, RngCore},
-    },
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -36,7 +33,7 @@ const ARGON2_MAX_T_COST: u32 = 20;
 const ARGON2_MIN_P_COST: u32 = 1;
 const ARGON2_MAX_P_COST: u32 = 16;
 
-/// Recommended AES-256-GCM encryption: generates a fresh random 96-bit nonce per message via `OsRng`
+/// Recommended AES-256-GCM encryption: generates a fresh random 96-bit nonce per message from the OS RNG
 /// and prepends it to the ciphertext.
 /// Key is expected to be a base64-encoded 32-byte key.
 /// Output is a base64-encoded string containing `[nonce (12B) | ciphertext | tag (16B)]`.
@@ -46,22 +43,19 @@ pub fn encrypt_aead(data: &[u8], key_b64: &str) -> Result<String, String> {
     Ok(STANDARD.encode(out))
 }
 
-/// Recommended AES-256-GCM encryption (raw bytes): generates a fresh random 96-bit nonce via `OsRng`.
+/// Recommended AES-256-GCM encryption (raw bytes): generates a fresh random 96-bit nonce from the OS RNG.
 /// Output is `[nonce (12B) | ciphertext | tag (16B)]`.
 pub fn encrypt_aead_bytes(data: &[u8], key_bytes: &[u8]) -> Result<Vec<u8>, String> {
     if key_bytes.len() != KEY_LEN {
         return Err(format!("invalid key length: expected {} bytes, got {}", KEY_LEN, key_bytes.len()));
     }
 
-    let mut nonce_bytes = [0u8; IV_LEN];
-    OsRng.fill_bytes(&mut nonce_bytes);
-
     let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| format!("cipher initialization failed: {:?}", e))?;
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let ciphertext = cipher.encrypt(nonce, Payload { msg: data, aad: &[] }).map_err(|e| format!("encryption failed: {:?}", e))?;
+    let nonce = Nonce::try_generate().map_err(|e| format!("nonce generation failed: {}", e))?;
+    let ciphertext = cipher.encrypt(&nonce, Payload { msg: data, aad: &[] }).map_err(|e| format!("encryption failed: {:?}", e))?;
 
     let mut output = Vec::with_capacity(IV_LEN + ciphertext.len());
-    output.extend_from_slice(&nonce_bytes);
+    output.extend_from_slice(&nonce);
     output.extend_from_slice(&ciphertext);
     Ok(output)
 }
@@ -84,9 +78,9 @@ pub fn decrypt_aead_bytes(encrypted_data: &[u8], key_bytes: &[u8]) -> Result<Vec
 
     let (nonce_bytes, ciphertext) = encrypted_data.split_at(IV_LEN);
     let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| format!("cipher initialization failed: {:?}", e))?;
-    let nonce = Nonce::from_slice(nonce_bytes);
+    let nonce = Nonce::try_from(nonce_bytes).map_err(|e| format!("invalid nonce: {}", e))?;
 
-    cipher.decrypt(nonce, Payload { msg: ciphertext, aad: &[] }).map_err(|e| format!("decryption failed: {:?}", e))
+    cipher.decrypt(&nonce, Payload { msg: ciphertext, aad: &[] }).map_err(|e| format!("decryption failed: {:?}", e))
 }
 
 /// Encrypts data using AES-256-GCM.
@@ -126,9 +120,9 @@ pub fn encrypt_as_bytes(data: &[u8], key_bytes: &[u8], iv_bytes: &[u8]) -> Resul
     }
 
     let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| format!("cipher initialization failed: {:?}", e))?;
-    let nonce = Nonce::from_slice(iv_bytes);
+    let nonce = Nonce::try_from(iv_bytes).map_err(|e| format!("invalid iv: {}", e))?;
 
-    let ciphertext = cipher.encrypt(nonce, Payload { msg: data, aad: &[] }).map_err(|e| format!("encryption failed: {:?}", e))?;
+    let ciphertext = cipher.encrypt(&nonce, Payload { msg: data, aad: &[] }).map_err(|e| format!("encryption failed: {:?}", e))?;
 
     Ok(ciphertext)
 }
@@ -170,10 +164,10 @@ pub fn decrypt_from_bytes(encrypted_data: &[u8], key_bytes: &[u8], iv_bytes: &[u
     }
 
     let cipher = Aes256Gcm::new_from_slice(key_bytes).map_err(|e| format!("cipher initialization failed: {:?}", e))?;
-    let nonce = Nonce::from_slice(iv_bytes);
+    let nonce = Nonce::try_from(iv_bytes).map_err(|e| format!("invalid iv: {}", e))?;
 
     let decrypted_data =
-        cipher.decrypt(nonce, Payload { msg: encrypted_data, aad: &[] }).map_err(|e| format!("decryption failed: {:?}", e))?;
+        cipher.decrypt(&nonce, Payload { msg: encrypted_data, aad: &[] }).map_err(|e| format!("decryption failed: {:?}", e))?;
 
     Ok(decrypted_data)
 }
@@ -182,12 +176,11 @@ pub fn argon2id_hash(password: &str, salt: Option<&[u8]>) -> Result<String, Stri
     let params = Params::new(30 * 1024, 6, 3, Some(32)).map_err(|e| e.to_string())?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
 
-    let salt_string = match salt {
-        Some(s) => SaltString::encode_b64(s).map_err(|e| e.to_string())?,
-        None => SaltString::generate(&mut OsRng),
-    };
-
-    let password_hash = argon2.hash_password(password.as_bytes(), &salt_string).map_err(|e| e.to_string())?;
+    let password_hash = match salt {
+        Some(s) => argon2.hash_password_with_salt(password.as_bytes(), s),
+        None => argon2.hash_password(password.as_bytes()),
+    }
+    .map_err(|e| e.to_string())?;
 
     Ok(password_hash.to_string())
 }
@@ -212,7 +205,7 @@ pub fn argon2id_match(password: &str, encoded_hash: &str) -> Result<bool, String
 
     match Argon2::default().verify_password(password.as_bytes(), &hash) {
         Ok(_) => Ok(true),
-        Err(argon2::password_hash::Error::Password) => Ok(false),
+        Err(argon2::password_hash::Error::PasswordInvalid) => Ok(false),
         Err(e) => Err(e.to_string()),
     }
 }
