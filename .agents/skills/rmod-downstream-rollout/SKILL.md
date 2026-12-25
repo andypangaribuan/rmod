@@ -40,7 +40,9 @@ This skill tracks all downstream repositories consuming `rmod` so breaking API, 
    - `FCT::to_json()` MUST return JSON numbers (`partner-api` + ICH Clearing in `cron-agent-clearing`).
    - `crypto::decrypt_raw` / `encrypt_raw` are used by Partner API auth and DB credential decryption across 6 repos.
    - `db::select*` read-replica-to-primary fallback is relied on for GCP Cloud SQL replication lag.
-7. **gRPC / `tonic` (`grc_*.rs`):** 4 checked-in generated files exist (`rmod`, `clog-v3`, `asset-price-service`, `partner-api`).
+7. **gRPC / `tonic` (`grc_*.rs`):** 4 checked-in generated files exist (`rmod`, `clog-v3`, `asset-price-service`, `partner-api`). The file in `rmod` is made with `tonic-prost-build` from `clog-v3/res/proto/grc-clog.proto`; output of the old `tonic-build` does not compile there. The files in the services are made with `tonic-build 0.12.3` and still compile with the current `rmod`. To move a service to the new generator, first move its `rmod` tag past `v1.0.45`, then:
+   - in `res/proto-generator.sh`, replace `tonic-build = "0.12.3"` with `tonic-prost-build` (same version as `tonic` in `rmod`) and `tonic_build::configure()` with `tonic_prost_build::configure()`;
+   - add `extern crate rmod as tonic_prost;` to `src/main.rs`.
 8. **PostgreSQL advisory locks:** `partner-api`, `cron-agent-clearing`, `cron-agent-mix`, and `cron-master-mix` share PG advisory locks. Any change to lock key hashing (e.g., SHA-256 + schema) must be deployed together in a maintenance window.
 
 ---

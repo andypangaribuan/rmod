@@ -26,13 +26,14 @@ rust_decimal = { version = "1.43.0", features = ["db-postgres", "serde-with-str"
 rust_decimal_macros = "1.40.0"
 reqwest = { version = "0.13.5", features = ["json"] }
 rustls = { version = "0.23.49", features = ["aws_lc_rs", "ring"] }
-tonic = { version = "0.12.3", features = ["transport", "tls", "tls-roots", "tls-native-roots"] }
-prost = "0.13.3"
+tonic = { version = "0.14.11", features = ["transport", "tls-aws-lc", "tls-native-roots"] }
+tonic-prost = "0.14.11"
+prost = "0.14.6"
 http = "1.6.0"
 http-body = "1.1.0"
 bytes = "1.12.2"
 http-body-util = "0.1.5"
-tonic-health = "0.12.3"
+tonic-health = "0.14.11"
 chrono-tz = "0.10.4"
 percent-encoding = "2.3.2"
 redis = { version = "1.8.5", features = ["tokio-comp", "tokio-rustls-comp"] }
@@ -44,6 +45,3 @@ askama = "0.16.1"
 hostname = "0.4.2"
 local-ip-address = "0.6.15"
 socket2 = "0.6.7"
-
-[lints.clippy]
-result_large_err = "allow"

@@ -49,6 +49,8 @@ This document describes the security controls built into `rmod` and how downstre
   - Remote (non-loopback) peers are blocked from spoofing loopback (`127.0.0.1` / `::1`) via forwarding headers.
 - **Body size limits (`src/fuse/fuse.rs`, `src/fuse/fuse_grpc.rs`, `src/http/http.rs`):**
   - Configurable via `RMOD_MAX_BODY_SIZE` (default `100 MiB`). Protobuf wire decoding enforces depth limits (`MAX_PROTO_DECODE_DEPTH = 32`).
+- **gRPC reset limit (`src/fuse/fuse_grpc.rs`):**
+  - The gRPC server closes a connection once it had to reset 1024 streams on it, for example because of broken requests. `tonic 0.14` has no such limit unless it is set, and then one client can fill the server's memory (RUSTSEC-2024-0003).
 
 ---
 

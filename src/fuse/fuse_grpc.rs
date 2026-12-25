@@ -20,13 +20,18 @@ static MAX_GRPC_BODY_SIZE: OnceLock<usize> = OnceLock::new();
 const MAX_PROTO_DECODE_DEPTH: usize = 32;
 const MAX_PROTO_SCAN_DEPTH: usize = 16;
 
+/// The server closes a connection once it had to reset this many streams on it, for example because of broken requests.
+/// 1024 is hyper's default, but tonic 0.14 has no limit at all when it is left unset: one client could then fill the
+/// server's memory (RUSTSEC-2024-0003).
+const MAX_LOCAL_ERROR_RESET_STREAMS: usize = 1024;
+
 fn max_grpc_body_size() -> usize {
     *MAX_GRPC_BODY_SIZE
         .get_or_init(|| std::env::var("RMOD_MAX_BODY_SIZE").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(100 * 1024 * 1024))
 }
 
 async fn collect_box_body(
-    body: tonic::body::BoxBody,
+    body: tonic::body::Body,
     limit: usize,
 ) -> Result<(bytes::Bytes, Option<tonic::codegen::http::HeaderMap>), Box<dyn std::error::Error + Send + Sync>> {
     let collected = http_body_util::Limited::new(body, limit).collect().await?;
@@ -35,12 +40,12 @@ async fn collect_box_body(
     Ok((bytes, trailers))
 }
 
-fn rebuild_box_body(bytes: bytes::Bytes, trailers: Option<tonic::codegen::http::HeaderMap>) -> tonic::body::BoxBody {
+fn rebuild_box_body(bytes: bytes::Bytes, trailers: Option<tonic::codegen::http::HeaderMap>) -> tonic::body::Body {
     let body = http_body_util::Full::new(bytes).map_err(|e| match e {});
     if let Some(t) = trailers {
-        tonic::body::BoxBody::new(body.with_trailers(async move { Some(Ok(t)) }))
+        tonic::body::Body::new(body.with_trailers(async move { Some(Ok(t)) }))
     } else {
-        tonic::body::BoxBody::new(body)
+        tonic::body::Body::new(body)
     }
 }
 
@@ -62,18 +67,18 @@ impl<S: tonic::server::NamedService> tonic::server::NamedService for ClogGrpcSer
     const NAME: &'static str = S::NAME;
 }
 
-impl<S> tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for ClogGrpcService<S>
+impl<S> tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for ClogGrpcService<S>
 where
     S: tonic::codegen::Service<
-            tonic::codegen::http::Request<tonic::body::BoxBody>,
-            Response = tonic::codegen::http::Response<tonic::body::BoxBody>,
+            tonic::codegen::http::Request<tonic::body::Body>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
             Error = std::convert::Infallible,
         > + Clone
         + Send
         + 'static,
     S::Future: Send + 'static,
 {
-    type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
     type Error = std::convert::Infallible;
     type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
@@ -81,7 +86,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
+    fn call(&mut self, req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
         let mut inner = self.inner.clone();
         Box::pin(async move {
             let (parts, body) = req.into_parts();
@@ -258,18 +263,18 @@ pub fn grpc_client<S>(service: S) -> ClogGrpcClientService<S> {
     ClogGrpcClientService { inner: service }
 }
 
-impl<S> tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>> for ClogGrpcClientService<S>
+impl<S> tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::Body>> for ClogGrpcClientService<S>
 where
     S: tonic::codegen::Service<
-            tonic::codegen::http::Request<tonic::body::BoxBody>,
-            Response = tonic::codegen::http::Response<tonic::body::BoxBody>,
+            tonic::codegen::http::Request<tonic::body::Body>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
         > + Clone
         + Send
         + 'static,
     S::Error: Into<tonic::codegen::StdError> + std::fmt::Display + Send + Sync + 'static,
     S::Future: Send + 'static,
 {
-    type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
     type Error = S::Error;
     type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
@@ -277,7 +282,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut req: tonic::codegen::http::Request<tonic::body::BoxBody>) -> Self::Future {
+    fn call(&mut self, mut req: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
         let mut inner = self.inner.clone();
         Box::pin(async move {
             let ctx = clog::get_current_ctx();
@@ -509,15 +514,20 @@ where
     }
 }
 
+fn server_builder() -> Server {
+    Server::builder().http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESET_STREAMS))
+}
+
 pub async fn grpc<S, F>(addr: &str, service: S, on_start: Option<F>)
 where
     S: tonic::codegen::Service<
-            tonic::codegen::http::Request<tonic::body::BoxBody>,
-            Response = tonic::codegen::http::Response<tonic::body::BoxBody>,
+            tonic::codegen::http::Request<tonic::body::Body>,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
             Error = std::convert::Infallible,
         > + tonic::server::NamedService
         + Clone
         + Send
+        + Sync
         + 'static,
     S::Future: Send + 'static,
     F: FnOnce(),
@@ -533,13 +543,13 @@ where
         f();
     }
 
-    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter.set_serving::<S>().await;
     health_reporter.set_service_status("", tonic_health::ServingStatus::Serving).await;
 
     let wrapped_service = ClogGrpcService { inner: service.clone() };
 
-    if let Err(e) = Server::builder()
+    if let Err(e) = server_builder()
         .add_service(health_service)
         .add_service(wrapped_service)
         .serve_with_shutdown(addr, async move {
@@ -870,5 +880,40 @@ mod tests {
             nested = next;
         }
         let _ = decode_protobuf_wire(&nested, None, 0);
+    }
+
+    #[test]
+    fn test_names_for_files_generated_by_tonic_build_012() {
+        // The checked-in `grc_*.rs` files of the services need these three names
+        let body: crate::body::BoxBody = crate::codegen::empty_body();
+        assert!(tonic::codegen::Body::is_end_stream(&body));
+        let _ = crate::codec::ProstCodec::<crate::grc::grc_clog::LogBatchRequest, crate::grc::grc_clog::LogResponse>::default();
+    }
+
+    #[tokio::test]
+    async fn test_server_closes_connection_after_too_many_broken_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_, health_service) = tonic_health::server::health_reporter();
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let server = tokio::spawn(server_builder().add_service(health_service).serve_with_incoming(incoming));
+
+        // HTTP/2 preface and empty settings, then requests with `:path` after a normal header, which is not allowed
+        let mut data = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0".to_vec();
+        for i in 0..=MAX_LOCAL_ERROR_RESET_STREAMS as u32 {
+            data.extend_from_slice(&[0, 0, 6, 1, 5]);
+            data.extend_from_slice(&(2 * i + 1).to_be_bytes());
+            data.extend_from_slice(&[0, 1, b'a', 1, b'b', 0x84]);
+        }
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&data).await.unwrap();
+
+        let mut answer = Vec::new();
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
+        server.abort();
+        assert!(closed.is_ok(), "the server must close the connection");
+        assert!(answer.windows(24).any(|w| w == b"too_many_internal_resets"));
     }
 }
