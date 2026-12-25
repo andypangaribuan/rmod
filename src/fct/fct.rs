@@ -84,6 +84,8 @@ impl FCT {
         if parts.len() > 1 { format!("{}{}{}", formatted_int, decimal_separator, parts[1]) } else { formatted_int }
     }
 
+    /// Gives a JSON number, which keeps 15 to 17 digits. A longer value is rounded: `123456789012345.6789` becomes
+    /// `123456789012345.67`. Use `to_string()` where every digit counts.
     pub fn to_json(&self) -> crate::json::Value {
         let s = self.0.normalize().to_string();
         crate::json::from_str::<crate::json::Value>(&s).unwrap_or(crate::json::json!(s))

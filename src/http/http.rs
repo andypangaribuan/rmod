@@ -10,7 +10,7 @@
 
 use crate::clog;
 use dashmap::DashMap;
-use reqwest::{Client, Method, Response, header::HeaderMap, redirect};
+use reqwest::{Client, Method, Response, ResponseBuilderExt, header::HeaderMap, redirect};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{LazyLock, OnceLock, RwLock};
@@ -238,25 +238,14 @@ async fn request<T: Serialize>(
                 return Ok(res);
             }
 
-            let status_code = res.status().as_u16() as i32;
-            let http_res = http::Response::from(res);
-            let (mut parts, body) = http_res.into_parts();
-
-            let limit = max_http_body_size();
-
-            let axum_body = axum::body::Body::new(body);
-            let res_bytes = match axum::body::to_bytes(axum_body, limit).await {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!("Failed to buffer HTTP response body for '{}': {}", action_name, e);
-                    parts.headers.remove(http::header::CONTENT_LENGTH);
-                    bytes::Bytes::new()
-                }
-            };
+            let mut status_code = res.status().as_u16() as i32;
+            let response_url = res.url().clone();
+            let (mut parts, body) = http::Response::from(res).into_parts();
+            let body = crate::util::body::read(body, max_http_body_size()).await;
             let duration_ms = i32::try_from(start_time.elapsed().as_millis()).unwrap_or(i32::MAX);
 
             let req_body_val = clog::parse_body_to_json_val(&req_body_str);
-            let res_body_lossy = String::from_utf8_lossy(&res_bytes);
+            let res_body_lossy = String::from_utf8_lossy(body.bytes());
             let res_body_val = clog::parse_body_to_json_val(&res_body_lossy);
 
             let mut payload_map = serde_json::json!({
@@ -266,6 +255,11 @@ async fn request<T: Serialize>(
                 "request_body": req_body_val,
                 "response_body": res_body_val,
             });
+
+            if let Some(err) = body.error() {
+                payload_map["error"] = serde_json::Value::String(format!("HTTP {} with an incomplete body: {}", status_code, err));
+                status_code = 500;
+            }
 
             if status_code >= 400 {
                 let bt = std::backtrace::Backtrace::force_capture();
@@ -305,9 +299,11 @@ async fn request<T: Serialize>(
                 info_json: info_map.to_string(),
             });
 
-            let reconstructed_http_res = http::Response::from_parts(parts, reqwest::Body::from(res_bytes));
-            let reconstructed_res = Response::from(reconstructed_http_res);
-            Ok(reconstructed_res)
+            // The conversion to `http::Response` has lost the URL
+            if let Ok(with_url) = http::Response::builder().url(response_url).body(()) {
+                parts.extensions.extend(with_url.into_parts().0.extensions);
+            }
+            Ok(Response::from(http::Response::from_parts(parts, reqwest::Body::wrap(body))))
         }
         Err(err) => {
             let duration_ms = i32::try_from(start_time.elapsed().as_millis()).unwrap_or(i32::MAX);

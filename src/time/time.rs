@@ -111,6 +111,7 @@ pub async fn sleep<T: ToDuration>(duration: T) {
     tokio::time::sleep(duration.to_duration()).await;
 }
 
+/// An invalid text gives zero, with a warning in the pod log. Use `try_to_duration` to handle it in the code.
 pub fn to_duration(duration: &str) -> Duration {
     let delta = to_delta(duration);
     let ms = delta.num_milliseconds();
@@ -123,8 +124,12 @@ pub fn try_to_duration(duration: &str) -> Result<Duration, String> {
     delta.to_std().map_err(|_| format!("Duration cannot be negative: '{}'", duration))
 }
 
+/// An invalid text gives zero, with a warning in the pod log. Use `try_to_delta` to handle it in the code.
 pub fn to_delta(duration: &str) -> TimeDelta {
-    try_to_delta(duration).unwrap_or_else(|_| TimeDelta::zero())
+    try_to_delta(duration).unwrap_or_else(|e| {
+        eprintln!("[time][WARN] {:?}, using zero", e);
+        TimeDelta::zero()
+    })
 }
 
 /// Fallible version of `to_delta`. Supports case-insensitive units, rejects double signs (e.g. `"--10s"`),

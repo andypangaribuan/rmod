@@ -76,6 +76,7 @@ pub(crate) async fn initialize_dist_lock(config: &RedisLockConfig) -> Result<(),
     }
 
     let addr = if config.use_tls.unwrap_or(false) {
+        crate::util::tls::ensure_crypto_provider();
         redis::ConnectionAddr::TcpTls { host: config.host.clone(), port: config.port, insecure: false, tls_params: None }
     } else {
         redis::ConnectionAddr::Tcp(config.host.clone(), config.port)

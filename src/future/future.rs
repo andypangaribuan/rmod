@@ -8,6 +8,7 @@
  * All Rights Reserved.
  */
 
+use crate::clog;
 use std::future::Future;
 use tokio::task::JoinSet;
 
@@ -28,7 +29,7 @@ where
     where
         F: Future<Output = V> + Send + 'static,
     {
-        self.join_set.spawn(async move { (key, fut.await) });
+        self.join_set.spawn(clog::with_current_ctx(async move { (key, fut.await) }));
     }
 
     pub async fn join_all(&mut self) -> Vec<(K, V)> {
@@ -94,10 +95,10 @@ where
         }
 
         let f_clone = std::sync::Arc::clone(&f);
-        join_set.spawn(async move {
+        join_set.spawn(clog::with_current_ctx(async move {
             let res = f_clone(idx, item).await;
             (idx, res)
-        });
+        }));
     }
 
     while let Some(res) = join_set.join_next().await {

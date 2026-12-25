@@ -49,6 +49,10 @@ docker compose up -d
 ./.taskfile create-db
 ```
 
+### Central Log Test
+
+`tests/central_log.rs` starts a REST server and a log service on `127.0.0.1` and checks which log entries arrive for real requests. It is a separate test program, because `clog::init` cannot be undone and would change the other tests.
+
 ### HTTP Mock-Server Tests
 
 `http::tests::*` start a local `axum` mock server on `127.0.0.1:0` and test GET/POST/PUT/PATCH/DELETE and timeout behavior.

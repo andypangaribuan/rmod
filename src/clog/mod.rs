@@ -9,13 +9,13 @@
  */
 
 mod info;
+mod worker;
 
+use futures_util::future::Either;
 use std::sync::OnceLock;
-use tokio::sync::mpsc;
-use tonic::transport::Channel;
 
 pub use crate::grc::grc_clog::log_service_server::{LogService, LogServiceServer};
-use crate::grc::grc_clog::{LogBatchRequest, LogEntryRequest, log_service_client::LogServiceClient};
+use crate::grc::grc_clog::{LogBatchRequest, LogEntryRequest};
 pub use info::*;
 
 pub type LogEntry = LogEntryRequest;
@@ -45,13 +45,11 @@ pub struct Config {
     pub environment: String,
 }
 
-enum WorkerCommand {
-    Log(Box<LogEntryRequest>),
-    Flush(tokio::sync::oneshot::Sender<()>),
-}
+/// Longer texts are cut in the logs.
+const MAX_TEXT_BYTES: usize = 100_000;
 
 static CLOG_CONFIG: OnceLock<Config> = OnceLock::new();
-static LOG_SENDER: OnceLock<mpsc::Sender<WorkerCommand>> = OnceLock::new();
+static LOG_SENDER: OnceLock<worker::LogSender> = OnceLock::new();
 
 /// Initialize central logging system in rmod.
 pub fn init(config: Config) {
@@ -62,9 +60,9 @@ pub fn init(config: Config) {
     if let Some(url_str) = url
         && !url_str.trim().is_empty()
     {
-        let (tx, rx) = mpsc::channel::<WorkerCommand>(10_000);
-        if LOG_SENDER.set(tx).is_ok() {
-            tokio::spawn(worker_loop(rx, url_str, service_name));
+        let (sender, worker) = worker::channel(url_str, service_name);
+        if LOG_SENDER.set(sender).is_ok() {
+            tokio::spawn(worker.run());
         }
     }
 }
@@ -77,13 +75,20 @@ pub fn get_current_ctx() -> Option<Context> {
     LOG_CTX.try_with(|ctx| ctx.borrow().clone()).ok()
 }
 
+/// Runs a future with the log context of the code that calls this function. A new task starts without one, so its
+/// logs and HTTP calls would lose the trace ID: use `tokio::spawn(clog::with_current_ctx(async move { ... }))`.
+pub fn with_current_ctx<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    match get_current_ctx() {
+        Some(ctx) => Either::Left(LOG_CTX.scope(std::cell::RefCell::new(ctx), fut)),
+        None => Either::Right(fut),
+    }
+}
+
 /// Force flush all pending central log entries asynchronously to the gRPC server.
+/// Also returns if the server does not answer; the entries then stay in memory and are sent later.
 pub async fn flush() {
     if let Some(sender) = LOG_SENDER.get() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if sender.send(WorkerCommand::Flush(tx)).await.is_ok() {
-            let _ = rx.await;
-        }
+        sender.flush().await;
     }
 }
 
@@ -114,21 +119,7 @@ pub fn set_service_name(service_name: impl Into<String>) {
 /// Push a log entry asynchronously into the background buffer.
 pub fn push_log(entry: LogEntryRequest) {
     if let Some(sender) = LOG_SENDER.get() {
-        match sender.try_send(WorkerCommand::Log(Box::new(entry))) {
-            Ok(_) => {}
-            Err(mpsc::error::TrySendError::Full(dropped)) => {
-                // Drop policy: Drop non-ERROR logs when buffer is full under extreme backpressure
-                if let WorkerCommand::Log(dropped_entry) = dropped
-                    && dropped_entry.log_type == "ERROR"
-                {
-                    eprintln!(
-                        "[clog][BUFFER_FULL_EMERGENCY] [{}] trace={} action={}",
-                        dropped_entry.service_name, dropped_entry.trace_id, dropped_entry.action_name
-                    );
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
-        }
+        sender.push(entry);
     }
 }
 
@@ -493,155 +484,6 @@ pub fn log_dist_lock_redis_unlock(action_name: &str, duration_ms: i32, status_co
     }
 }
 
-/// Background worker loop that buffers logs and flushes batches to central-log gRPC server.
-async fn worker_loop(mut rx: mpsc::Receiver<WorkerCommand>, target_url: String, service_name: String) {
-    let mut buffer: Vec<LogEntryRequest> = Vec::with_capacity(500);
-    let mut total_bytes: usize = 0;
-    let max_batch_size = 500;
-    let max_batch_bytes = 2 * 1024 * 1024; // 2MB
-    let flush_interval = tokio::time::Duration::from_millis(500);
-
-    let mut flush_tick = tokio::time::interval(flush_interval);
-    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    let mut shutdown_rx = crate::util::lifecycle::subscribe_watch();
-    let mut shutdown_flushed = false;
-    let mut client: Option<LogServiceClient<Channel>> = None;
-
-    loop {
-        tokio::select! {
-            maybe_cmd = rx.recv() => {
-                match maybe_cmd {
-                    Some(WorkerCommand::Log(entry)) => {
-                        total_bytes += entry.payload_json.len();
-                        buffer.push(*entry);
-
-                        if buffer.len() >= max_batch_size || total_bytes >= max_batch_bytes {
-                            flush_batch(&mut client, &target_url, &service_name, &mut buffer, &mut total_bytes).await;
-                        }
-                    }
-                    Some(WorkerCommand::Flush(done_tx)) => {
-                        drain_and_flush(
-                            &mut rx,
-                            &mut client,
-                            &target_url,
-                            &service_name,
-                            &mut buffer,
-                            &mut total_bytes,
-                            max_batch_size,
-                            max_batch_bytes,
-                        )
-                        .await;
-                        let _ = done_tx.send(());
-                    }
-                    None => {
-                        // Channel closed, flush remaining and exit loop
-                        if !buffer.is_empty() {
-                            flush_batch(&mut client, &target_url, &service_name, &mut buffer, &mut total_bytes).await;
-                        }
-                        break;
-                    }
-                }
-            }
-            _ = flush_tick.tick() => {
-                if !buffer.is_empty() {
-                    flush_batch(&mut client, &target_url, &service_name, &mut buffer, &mut total_bytes).await;
-                }
-            }
-            res = shutdown_rx.changed(), if !shutdown_flushed => {
-                if res.is_err() || *shutdown_rx.borrow() {
-                    shutdown_flushed = true;
-                    // Application shutdown triggered: drain remaining logs in bounded chunks and flush
-                    drain_and_flush(
-                        &mut rx,
-                        &mut client,
-                        &target_url,
-                        &service_name,
-                        &mut buffer,
-                        &mut total_bytes,
-                        max_batch_size,
-                        max_batch_bytes,
-                    )
-                    .await;
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn drain_and_flush(
-    rx: &mut mpsc::Receiver<WorkerCommand>,
-    client: &mut Option<LogServiceClient<Channel>>,
-    target_url: &str,
-    service_name: &str,
-    buffer: &mut Vec<LogEntryRequest>,
-    total_bytes: &mut usize,
-    max_batch_size: usize,
-    max_batch_bytes: usize,
-) {
-    let mut pending_flush_txs = Vec::new();
-    while let Ok(cmd) = rx.try_recv() {
-        match cmd {
-            WorkerCommand::Log(entry) => {
-                *total_bytes += entry.payload_json.len();
-                buffer.push(*entry);
-                if buffer.len() >= max_batch_size || *total_bytes >= max_batch_bytes {
-                    flush_batch(client, target_url, service_name, buffer, total_bytes).await;
-                }
-            }
-            WorkerCommand::Flush(tx) => {
-                pending_flush_txs.push(tx);
-            }
-        }
-    }
-    if !buffer.is_empty() {
-        flush_batch(client, target_url, service_name, buffer, total_bytes).await;
-    }
-    for tx in pending_flush_txs {
-        let _ = tx.send(());
-    }
-}
-
-async fn flush_batch(
-    client: &mut Option<LogServiceClient<Channel>>,
-    target_url: &str,
-    service_name: &str,
-    buffer: &mut Vec<LogEntryRequest>,
-    total_bytes: &mut usize,
-) {
-    if buffer.is_empty() {
-        return;
-    }
-
-    let entries = std::mem::take(buffer);
-    *total_bytes = 0;
-
-    // Connect if client is not connected
-    if client.is_none() {
-        if target_url.starts_with("https://") {
-            let _ = crate::rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-
-        match crate::util::grpc_client::connect(target_url).await {
-            Ok(channel) => *client = Some(LogServiceClient::new(channel)),
-            Err(e) => {
-                eprintln!("[clog][WARN] Failed to connect to central-log service '{}': {}", target_url, e);
-                return;
-            }
-        }
-    }
-
-    if let Some(c) = client {
-        let req = tonic::Request::new(LogBatchRequest { entries });
-        if let Err(e) = c.push_batch(req).await {
-            eprintln!("[clog][WARN] Failed to push log batch for service '{}': {}", service_name, e);
-            // Reset client to trigger reconnect on next attempt
-            *client = None;
-        }
-    }
-}
-
 pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -651,6 +493,10 @@ pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+fn cut_text(s: &str) -> String {
+    if s.len() > MAX_TEXT_BYTES { format!("{}... [TRUNCATED]", truncate_utf8(s, MAX_TEXT_BYTES)) } else { s.to_string() }
 }
 
 pub(crate) fn parse_body_to_json_val(s: &str) -> serde_json::Value {
@@ -665,11 +511,7 @@ pub(crate) fn parse_body_to_json_val(s: &str) -> serde_json::Value {
         return v;
     }
 
-    if s.len() > 100_000 {
-        serde_json::Value::String(format!("{}... [TRUNCATED]", truncate_utf8(s, 100_000)))
-    } else {
-        serde_json::Value::String(s.to_string())
-    }
+    serde_json::Value::String(cut_text(s))
 }
 
 #[cfg(test)]

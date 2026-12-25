@@ -23,7 +23,7 @@ This document records intentional design choices in `rmod`. Treat these as delib
 ## ADR-003: Numeric `FCT::to_json()` Format & Float Operators
 - **Location:** `src/fct/fct.rs`
 - **Decision:**
-  - `FCT::to_json()` and `FCT::to_json_val()` emit JSON numbers (not JSON strings).
+  - `FCT::to_json()` and `FCT::to_json_val()` emit JSON numbers (not JSON strings). A JSON number keeps 15 to 17 digits, a longer value is rounded: send `to_string()` where every digit counts.
   - `FCT` retains `f32`/`f64` arithmetic operators (`+`, `-`, `*`, `/`, `%` via `impl_op_float!`), while also exposing overflow/zero-safe `checked_{add,sub,mul,div,rem}`.
 - **Rationale:** External REST and clearing wire contracts expect numeric JSON fields, and downstream financial calculations rely on existing `FCT` + float convenience operators.
 - **Constraint:** Do not change `to_json()` to strings and do not remove float arithmetic operators. Prefer `checked_*` for new fallible calculations.
@@ -71,3 +71,11 @@ This document records intentional design choices in `rmod`. Treat these as delib
 - **Decision:**
   - Keep synchronous `Tx::rollback(&self)` alongside `rollback_async(&self)` so callers can continue using `defer! { tx.rollback() }`.
   - Keep `std::process::exit(0)` at the end of `lifecycle::graceful_shutdown` so infinite background cron/job loops do not block container termination until Kubernetes `SIGKILL`.
+
+---
+
+## ADR-010: Failed Log Batches Are Sent Again Unchanged
+- **Location:** `src/clog/worker.rs`
+- **Decision:** A batch that fails stays in memory and is sent again unchanged, at most 3 times. Before that, the worker sends one new `WARN` entry (`clog: sending log entries failed`), and only when this entry is accepted the batch gets its next attempt.
+- **Rationale:** After a broken connection nobody knows whether the batch was stored, and the log database refuses a batch with an entry that it already has. New entries in the same batch would be lost. The extra entry shows that the whole way works again: a proxy accepts connections while the log service is down, and the log service accepts an empty batch while its database is down.
+- **Constraint:** Do not decide by the gRPC status whether a batch is sent again. The web page that nginx sends for `502` looks like an error of the log service itself.

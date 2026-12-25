@@ -12,7 +12,9 @@ This skill tracks all downstream repositories consuming `rmod` so breaking API, 
 
 ## 1. Downstream Repository Inventory
 
-### Rust Repositories (10 total)
+The paths are the ones on the Mac. On the Linux machine, the root is `/files/repo/gh`.
+
+### Rust Repositories (15 total)
 1. `/Users/apangaribuan/ark/repo/gh/clog/clog-v3` (gRPC central log service; has `src/grc/grc_clog.rs`)
 2. `/Users/apangaribuan/ark/repo/gh/untold/treasury/v3/asset-price-fetcher` (REST + cron; depends on `quick-xml`)
 3. `/Users/apangaribuan/ark/repo/gh/untold/treasury/v3/asset-price-service` (gRPC service; has `src/grc/grc_asset_price_service.rs`)
@@ -23,15 +25,23 @@ This skill tracks all downstream repositories consuming `rmod` so breaking API, 
 8. `/Users/apangaribuan/ark/repo/gh/untold/treasury/v3/partner-api` (REST + gRPC client `grc_asset_price_service.rs` + PG lock + `jwt::encode` + dynamic tenant DBs)
 9. `/Users/apangaribuan/ark/repo/gh/untold/treasury/v3/partner-console` (Askama HTML UI via `ctx.html` + `jwt::encode` + `CookieJar` + single `DB_LIB` pool)
 10. `/Users/apangaribuan/ark/repo/gh/untold/treasury/v3/partner-dashboard` (Askama HTML UI via `ctx.html` + `jwt::encode` + `CookieJar` + dynamic tenant DBs)
+11. `/Users/apangaribuan/ark/repo/gh/rmod-console` (library for web consoles, with its own GitHub tags)
+12. `/Users/apangaribuan/ark/repo/gh/bastiq/console` (Askama HTML UI; uses `rmod` and `rmod-console`, and both must point to the same `rmod` tag, so update and tag `rmod-console` first)
+13. `/Users/apangaribuan/ark/repo/gh/bastiq/proxy` (reverse proxy with `Fuse::fallback_stream`)
+14. `/Users/apangaribuan/ark/repo/gh/supervise/engine` (PG lock)
+15. `/Users/apangaribuan/ark/repo/gh/supervise/web` (Askama HTML UI)
 
-### Non-Rust Repository (Do NOT Touch)
+`supervise/engine` and `supervise/web` are still on `v1.0.37` (December 2026) and need code changes for the API changes of `v1.0.39`. That version also changed the PG lock keys: old and new `engine` pods must not run at the same time.
+
+### Do NOT Touch
+- `/Users/apangaribuan/ark/repo/gh/untold/backup` — old copies, never scan or update them.
 - `/Users/apangaribuan/ark/repo/gh/untold/treasury/v3/docs-partner-api` — Next.js / Markdoc docs site (no `Cargo.toml`, no `.rs` files).
 
 ---
 
 ## 2. High-Risk Coupling Points to Always Check
 
-1. **`DbConfig` struct literals:** Constructed in `src/app/env.rs` (all 10 repos) and `src/ext/support.rs` (`cron-agent-*`, `cron-master-*`, `partner-api`, `partner-dashboard`). Any new field on `DbConfig` must be added to all 37 literals.
+1. **`DbConfig` struct literals:** Constructed in `src/app/env.rs` (all repos except `rmod-console`), `src/ext/support.rs` (`cron-agent-*`, `cron-master-*`, `partner-api`, `partner-dashboard`) and `src/ext/node_registry.rs` (`bastiq/console`, `supervise/web`). Any new field on `DbConfig` must be added to all of them.
 2. **JWT (`util::jwt::encode`):** Called in `partner-api/src/handler/auth/token.rs`, `partner-console/src/handler/event/auth/login.rs`, and `partner-dashboard/src/handler/event/auth/login.rs`. Note `partner-api` loads per-partner secrets from DB (do not enforce a hard 32-byte minimum unless confirmed in prod DB).
 3. **HTML rendering (`ctx.html` / `FuseHtml`):** All full-page Askama templates in `partner-console/src/handler/page/*` and `partner-dashboard/src/handler/page/*` must use `ctx.html(...)` (SSE fragments use `datastar_fragment!`).
 4. **DB pool isolation (`partner-console`):** `partner-console` only initializes `DB_LIB` (never per-partner DB pools). Always pass `DB_LIB`, not `&partner.db_key`.
@@ -67,12 +77,13 @@ Keep local `path` until the user confirms they have created and pushed the GitHu
 
 ## 4. Bulk Verification Command
 
-Run across all 10 Rust repositories to confirm zero compile/format errors:
+Run across all Rust repositories to confirm zero compile/format errors:
 
 ```bash
 for d in \
   /Users/apangaribuan/ark/repo/gh/clog/clog-v3 \
-  /Users/apangaribuan/ark/repo/gh/untold/treasury/v3/{asset-price-fetcher,asset-price-service,cron-agent-clearing,cron-agent-mix,cron-master-clearing,cron-master-mix,partner-api,partner-console,partner-dashboard}
+  /Users/apangaribuan/ark/repo/gh/untold/treasury/v3/{asset-price-fetcher,asset-price-service,cron-agent-clearing,cron-agent-mix,cron-master-clearing,cron-master-mix,partner-api,partner-console,partner-dashboard} \
+  /Users/apangaribuan/ark/repo/gh/{rmod-console,bastiq/console,bastiq/proxy,supervise/engine,supervise/web}
 do
   echo "=== $(basename "$d") ==="
   (cd "$d" && cargo check --all-targets && cargo fmt --check) || break

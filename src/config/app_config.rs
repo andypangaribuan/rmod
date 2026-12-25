@@ -121,6 +121,11 @@ pub(crate) fn build_pg_connect_options(config: &DbConfig) -> Result<PgConnectOpt
         }
     }
 
+    // The only mode that needs it. The mode can also come from the environment variable `PGSSLMODE`.
+    if matches!(connect_options.get_ssl_mode(), PgSslMode::VerifyCa) {
+        crate::util::tls::ensure_crypto_provider();
+    }
+
     Ok(connect_options)
 }
 

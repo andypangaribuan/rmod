@@ -8,32 +8,40 @@
  * All Rights Reserved.
  */
 
-use crate::tonic::transport::{Channel, Endpoint};
-use std::sync::Once;
+use crate::tonic::transport::{Channel, ClientTlsConfig, Endpoint, Error};
 use std::time::Duration;
 
-static INIT_CRYPTO_PROVIDER: Once = Once::new();
+// The same limits as in `rmod::http`
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn ensure_rustls_provider() {
-    INIT_CRYPTO_PROVIDER.call_once(|| {
-        let _ = crate::rustls::crypto::aws_lc_rs::default_provider().install_default();
-    });
+// If a call waits and nothing arrives for the interval, the server must show within the timeout that it is alive.
+// Otherwise the connection is closed, and the next call opens a new one. The interval should not be shorter: gRPC
+// servers in other languages close a connection if the client asks too often.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connects to a gRPC server. Connecting may take 10 seconds, and every call may wait 30 seconds for its answer.
+/// Use [`connect_with_timeout`] for calls that need more time, and for streams that can be silent for minutes.
+pub async fn connect(url: &str) -> Result<Channel, Error> {
+    let endpoint = Endpoint::from_shared(url.to_string())?
+        .timeout(CALL_TIMEOUT)
+        .http2_keep_alive_interval(KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(KEEP_ALIVE_TIMEOUT);
+    open(endpoint, CONNECT_TIMEOUT).await
 }
 
-pub async fn connect(url: &str) -> Result<Channel, crate::tonic::transport::Error> {
-    let mut endpoint = Endpoint::from_shared(url.to_string())?;
-    if endpoint.uri().scheme_str() == Some("https") {
-        ensure_rustls_provider();
-        endpoint = endpoint.tls_config(crate::tonic::transport::ClientTlsConfig::new().with_native_roots())?;
-    }
-    endpoint.connect().await
+/// Connects to a gRPC server. `timeout` is the limit for connecting, and also for every call.
+pub async fn connect_with_timeout(url: &str, timeout: Duration) -> Result<Channel, Error> {
+    open(Endpoint::from_shared(url.to_string())?.timeout(timeout), timeout).await
 }
 
-pub async fn connect_with_timeout(url: &str, timeout: Duration) -> Result<Channel, crate::tonic::transport::Error> {
-    let mut endpoint = Endpoint::from_shared(url.to_string())?.connect_timeout(timeout).timeout(timeout);
+async fn open(endpoint: Endpoint, connect_timeout: Duration) -> Result<Channel, Error> {
+    let mut endpoint = endpoint.connect_timeout(connect_timeout);
     if endpoint.uri().scheme_str() == Some("https") {
-        ensure_rustls_provider();
-        endpoint = endpoint.tls_config(crate::tonic::transport::ClientTlsConfig::new().with_native_roots())?;
+        super::tls::ensure_crypto_provider();
+        // `connect_timeout` does not include the TLS handshake
+        endpoint = endpoint.tls_config(ClientTlsConfig::new().with_native_roots().timeout(connect_timeout))?;
     }
     endpoint.connect().await
 }

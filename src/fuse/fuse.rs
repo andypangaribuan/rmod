@@ -208,13 +208,7 @@ impl Fuse {
 
                 let query_params = parts.uri.query().unwrap_or_default().to_string();
                 let user_agent = parts.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-                let client_ip = parts
-                    .headers
-                    .get("x-forwarded-for")
-                    .or_else(|| parts.headers.get("x-real-ip"))
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
+                let client_ip = r_context_client_ip::extract_client_ip_from_parts(&parts.headers, &parts.extensions);
 
                 let user_uid = parts.headers.get("x-user-uid").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
                 let partner_uid = parts.headers.get("x-partner-uid").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
@@ -305,20 +299,13 @@ impl Fuse {
                             return response;
                         }
 
-                        let (mut res_parts, res_body) = response.into_parts();
-                        let res_bytes = match axum::body::to_bytes(res_body, limit).await {
-                            Ok(b) => b,
-                            Err(err) => {
-                                tracing::warn!("Failed to buffer response body for '{}': {}", endpoint_key, err);
-                                res_parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-                                axum::body::Bytes::new()
-                            }
-                        };
+                        let (res_parts, res_body) = response.into_parts();
+                        let res_body = crate::util::body::read(res_body, limit).await;
 
                         let duration_ms = i32::try_from(start_time.elapsed().as_millis()).unwrap_or(i32::MAX);
-                        let status_code = res_parts.status.as_u16() as i32;
+                        let mut status_code = res_parts.status.as_u16() as i32;
 
-                        let res_body_str = String::from_utf8_lossy(&res_bytes);
+                        let res_body_str = String::from_utf8_lossy(res_body.bytes());
                         let res_body_val = crate::clog::parse_body_to_json_val(&res_body_str);
 
                         let mut payload_map = serde_json::json!({
@@ -326,6 +313,12 @@ impl Fuse {
                             "path": path_clone,
                             "response_body": res_body_val,
                         });
+
+                        if let Some(err) = res_body.error() {
+                            payload_map["error"] =
+                                serde_json::Value::String(format!("HTTP {} with an incomplete body: {}", status_code, err));
+                            status_code = 500;
+                        }
 
                         if status_code >= 400 {
                             if let Some(loc) = ctx.res_location {
@@ -370,7 +363,7 @@ impl Fuse {
                             info_json: info_map.to_string(),
                         });
 
-                        axum::response::Response::from_parts(res_parts, Body::from(res_bytes))
+                        axum::response::Response::from_parts(res_parts, Body::new(res_body))
                     })
                     .await
             };

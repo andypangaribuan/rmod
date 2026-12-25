@@ -85,6 +85,7 @@ flowchart LR
 - **Web & gRPC (`fuse` + `rmod-macros`):**
   - `#[rmod::fuse_handler]` wraps `async fn handler(ctx: &mut FuseRContext) -> FuseResult` into a `BoxFuture` function pointer (`FuseHandler`), preserving the parameter name.
   - Every route runs `precondition` → `handlers` → `defer`, scoped inside `clog::LOG_CTX` (`tokio::task_local!`) so DB queries, distributed locks, and outbound HTTP calls automatically inherit `trace_id`, `parent_uid`, `user_uid`, and `partner_uid`.
+  - `future_burst`, `FuturePool` and `defer_async!` pass this context on to their tasks. Your own tasks need it explicitly: `tokio::spawn(clog::with_current_ctx(async move { ... }))`.
   - Responses dispatch by concrete `Arc<dyn Any>` type: `FuseHtml` (`ctx.html(...)`) renders `text/html`; `String`/`&'static str` renders `text/plain`; `serde_json::Value` renders JSON; `Vec<u8>` renders raw bytes.
 - **Database (`db` + `store::db_store`):**
   - `store::db_store` holds named write/read pool pairs indexed by string key (supporting multi-tenant/partner databases).
@@ -98,7 +99,8 @@ flowchart LR
   - Two isolated Moka registries: `TTL_GROUPS` (group-wide TTL) and `EXP_GROUPS` (per-entry custom expiry via `CustomExpiry`).
   - Supports point/full invalidation (`invalidate_*`, `invalidate_all_*`, `remove_group_*`) and single-flight stampede protection (`get_or_try_insert_*`).
 - **Central Logging (`clog`):**
-  - Non-blocking channel (`mpsc`) batches `LogEntry` payloads by count/byte size/interval and ships them over gRPC (`grc_clog::LogServiceClient`) with `flush()` hooked into graceful shutdown.
+  - Non-blocking channel (`mpsc`) batches `LogEntry` payloads by count (500), byte size (1 MB) and interval (500 ms) and ships them over gRPC (`grc_clog::LogServiceClient`) with `flush()` hooked into graceful shutdown.
+  - While the log service or its database is down, up to 10,000 entries (at most 64 MB) wait in memory. Afterwards the central log gets one `WARN` entry `clog: sending log entries failed`, which also tells how many entries were dropped.
 - **Lifecycle & Healthcheck (`config` + `util::lifecycle` + `util::ext`):**
   - `--healthcheck` CLI flag probes `APP_PORT_GRPC` (gRPC Health v1) and/or `APP_PORT_RESTFUL` (`GET /healthz`) on `u16` ports and exits `0`/`1`.
   - `lifecycle::graceful_shutdown` broadcasts shutdown to servers, runs registered `before_graceful_shutdown` callbacks (e.g., `clog::flush()`), and exits cleanly.
