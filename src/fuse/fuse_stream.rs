@@ -132,22 +132,39 @@ pub fn redact_cookie_header(raw: &str, names: &[String]) -> String {
         .join("; ")
 }
 
+fn parse_header_value_to_json(raw: String) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}')) || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        return v;
+    }
+    serde_json::Value::String(raw)
+}
+
 fn headers_to_json(headers: &HeaderMap, redact_cookies: &[String]) -> serde_json::Value {
     let mut headers_map = serde_json::Map::new();
+    let mut multi_keys = std::collections::HashSet::new();
     for (name, val) in headers.iter() {
         let key = name.as_str().to_string();
         let raw_val = String::from_utf8_lossy(val.as_bytes()).into_owned();
-        let rendered = if key.eq_ignore_ascii_case("cookie") && !redact_cookies.is_empty() {
-            redact_cookie_header(&raw_val, redact_cookies)
+        let value = if key.eq_ignore_ascii_case("cookie") {
+            let rendered = if !redact_cookies.is_empty() { redact_cookie_header(&raw_val, redact_cookies) } else { raw_val };
+            serde_json::Value::String(rendered)
         } else {
-            raw_val
+            parse_header_value_to_json(raw_val)
         };
-        let value = serde_json::Value::String(rendered);
         match headers_map.get_mut(&key) {
-            Some(serde_json::Value::Array(arr)) => arr.push(value),
             Some(existing) => {
-                let prev = existing.take();
-                *existing = serde_json::Value::Array(vec![prev, value]);
+                if multi_keys.contains(&key) {
+                    if let serde_json::Value::Array(arr) = existing {
+                        arr.push(value);
+                    }
+                } else {
+                    let prev = existing.take();
+                    *existing = serde_json::Value::Array(vec![prev, value]);
+                    multi_keys.insert(key);
+                }
             }
             None => {
                 headers_map.insert(key, value);
@@ -529,6 +546,39 @@ mod tests {
         let raw = "session=abc123; __Host-bastiq_token=secret.jwt.here; theme=dark; bastiq_oauth=xyz";
         let redacted = redact_cookie_header(raw, &["__Host-bastiq_token".to_string(), "bastiq_oauth".to_string()]);
         assert_eq!(redacted, "session=abc123; __Host-bastiq_token=[REDACTED]; theme=dark; bastiq_oauth=[REDACTED]");
+    }
+
+    #[test]
+    fn test_headers_to_json_parses_json_values_and_keeps_strings() {
+        use axum::http::{HeaderName, HeaderValue};
+
+        let mut headers = HeaderMap::new();
+        headers.insert(HeaderName::from_static("cf-visitor"), HeaderValue::from_static(r#"{"scheme":"https"}"#));
+        headers.insert(HeaderName::from_static("x-json-arr"), HeaderValue::from_static(r#"["a", 2, {"nested": true}]"#));
+        headers.insert(HeaderName::from_static("x-invalid-json"), HeaderValue::from_static(r#"{scheme: https}"#));
+        headers.insert(HeaderName::from_static("x-forwarded-port"), HeaderValue::from_static("443"));
+        headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
+        headers.insert(HeaderName::from_static("sec-ch-ua-platform"), HeaderValue::from_static(r#""macOS""#));
+        headers.insert(HeaderName::from_static("x-empty"), HeaderValue::from_static(""));
+        headers.insert(HeaderName::from_static("cookie"), HeaderValue::from_static("__Host-bastiq_token=secret; theme=dark"));
+        headers.append(HeaderName::from_static("x-dup-arr"), HeaderValue::from_static("[1, 2]"));
+        headers.append(HeaderName::from_static("x-dup-arr"), HeaderValue::from_static("[3, 4]"));
+        headers.append(HeaderName::from_static("x-dup-arr"), HeaderValue::from_static("plain"));
+        headers.append(HeaderName::from_static("x-dup-str"), HeaderValue::from_static("first"));
+        headers.append(HeaderName::from_static("x-dup-str"), HeaderValue::from_static("second"));
+
+        let parsed = headers_to_json(&headers, &["__Host-bastiq_token".to_string()]);
+
+        assert_eq!(parsed["cf-visitor"], serde_json::json!({ "scheme": "https" }));
+        assert_eq!(parsed["x-json-arr"], serde_json::json!(["a", 2, { "nested": true }]));
+        assert_eq!(parsed["x-invalid-json"], serde_json::json!("{scheme: https}"));
+        assert_eq!(parsed["x-forwarded-port"], serde_json::json!("443"));
+        assert_eq!(parsed["upgrade-insecure-requests"], serde_json::json!("1"));
+        assert_eq!(parsed["sec-ch-ua-platform"], serde_json::json!(r#""macOS""#));
+        assert_eq!(parsed["x-empty"], serde_json::json!(""));
+        assert_eq!(parsed["cookie"], serde_json::json!("__Host-bastiq_token=[REDACTED]; theme=dark"));
+        assert_eq!(parsed["x-dup-arr"], serde_json::json!([[1, 2], [3, 4], "plain"]));
+        assert_eq!(parsed["x-dup-str"], serde_json::json!(["first", "second"]));
     }
 
     #[test]
