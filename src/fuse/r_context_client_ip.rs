@@ -227,13 +227,37 @@ pub(crate) fn extract_client_ip_from_parts(headers: &HeaderMap, extensions: &Ext
         !(is_loopback_ip(ip) && !peer_is_loopback)
     };
 
+    let is_proxy_hop = |ip: IpAddr| -> bool {
+        if trusted.is_empty() { is_private_ip(ip) } else { trusted.iter().any(|m| m.matches_as_hop(ip)) || is_private_ip(ip) }
+    };
+    let mut fallback_private_ip: Option<IpAddr> = None;
+
     // 1. Edge / CDN single-IP headers (validated as genuine IpAddr)
-    for header in ["cf-connecting-ip", "fastly-client-ip", "true-client-ip", "x-real-ip"] {
+    for header in ["cf-connecting-ip", "fastly-client-ip", "true-client-ip"] {
         if let Some(raw) = headers.get(header).and_then(|v| v.to_str().ok())
             && let Some(ip) = parse_valid_ip(raw)
             && accept_header_ip(ip)
         {
+            if !is_proxy_hop(ip) {
+                return ip.to_string();
+            }
+            if fallback_private_ip.is_none() {
+                fallback_private_ip = Some(ip);
+            }
+        }
+    }
+
+    // 1b. X-Real-IP: return immediately if public; if it is a private/trusted proxy hop
+    // (e.g., an intermediate proxy's `$remote_addr`), keep it as fallback and inspect forwarded chains first.
+    if let Some(raw) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Some(ip) = parse_valid_ip(raw)
+        && accept_header_ip(ip)
+    {
+        if !is_proxy_hop(ip) {
             return ip.to_string();
+        }
+        if fallback_private_ip.is_none() {
+            fallback_private_ip = Some(ip);
         }
     }
 
@@ -248,7 +272,12 @@ pub(crate) fn extract_client_ip_from_parts(headers: &HeaderMap, extensions: &Ext
         if let Some(raw) = join_header_values(header)
             && let Some(ip) = retrieve_forwarded_ip(&raw, &trusted, accept_header_ip)
         {
-            return ip.to_string();
+            if !is_proxy_hop(ip) {
+                return ip.to_string();
+            }
+            if fallback_private_ip.is_none() {
+                fallback_private_ip = Some(ip);
+            }
         }
     }
 
@@ -256,7 +285,12 @@ pub(crate) fn extract_client_ip_from_parts(headers: &HeaderMap, extensions: &Ext
     if let Some(raw) = join_header_values("forwarded") {
         let ips = parse_rfc7239_forwarded(&raw);
         if let Some(ip) = select_rightmost_ip(ips.into_iter().rev(), &trusted, accept_header_ip) {
-            return ip.to_string();
+            if !is_proxy_hop(ip) {
+                return ip.to_string();
+            }
+            if fallback_private_ip.is_none() {
+                fallback_private_ip = Some(ip);
+            }
         }
     }
 
@@ -265,7 +299,12 @@ pub(crate) fn extract_client_ip_from_parts(headers: &HeaderMap, extensions: &Ext
         if let Some(raw) = join_header_values(header)
             && let Some(ip) = retrieve_forwarded_ip(&raw, &trusted, accept_header_ip)
         {
-            return ip.to_string();
+            if !is_proxy_hop(ip) {
+                return ip.to_string();
+            }
+            if fallback_private_ip.is_none() {
+                fallback_private_ip = Some(ip);
+            }
         }
     }
 
@@ -274,10 +313,18 @@ pub(crate) fn extract_client_ip_from_parts(headers: &HeaderMap, extensions: &Ext
         && let Some(ip) = parse_valid_ip(raw)
         && accept_header_ip(ip)
     {
-        return ip.to_string();
+        if !is_proxy_hop(ip) {
+            return ip.to_string();
+        }
+        if fallback_private_ip.is_none() {
+            fallback_private_ip = Some(ip);
+        }
     }
 
-    // 6. Remote TCP peer fallback
+    // 6. Private forwarded IP fallback (for genuine internal LAN/VPN callers), then direct TCP peer
+    if let Some(ip) = fallback_private_ip {
+        return ip.to_string();
+    }
     peer_ip.map(|ip| ip.to_string()).unwrap_or_default()
 }
 
@@ -397,6 +444,54 @@ mod tests {
         assert_eq!(FuseRContext::new(any_req).client_ip(), "203.0.113.50");
 
         // Reset global trusted proxies so other tests see default state
+        set_trusted_proxies(vec![]);
+    }
+
+    #[test]
+    fn test_private_x_real_ip_falls_through_to_public_forwarded_ip() {
+        set_trusted_proxies(vec!["127.0.0.1".to_string(), "172.18.*".to_string(), "10.1.*".to_string()]);
+
+        // Multi-hop Nginx sets X-Real-IP to internal proxy (10.1.0.10) while X-Forwarded-For holds the public client IP
+        let mut req1 = Request::builder()
+            .uri("/oauth/google/callback")
+            .header("x-real-ip", "10.1.0.10")
+            .header("x-forwarded-for", "103.244.205.130, 10.1.0.10")
+            .body(Body::empty())
+            .unwrap();
+        req1.extensions_mut().insert(ConnectInfo("172.18.0.1:4321".parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(FuseRContext::new(req1).client_ip(), "103.244.205.130");
+
+        // X-Real-IP and X-Forwarded-For hold internal ingress IP while X-Original-Forwarded-For holds public client IP
+        let mut req2 = Request::builder()
+            .uri("/oauth/google/callback")
+            .header("x-real-ip", "10.81.0.125")
+            .header("x-forwarded-for", "10.81.0.125")
+            .header("x-original-forwarded-for", "103.244.205.130")
+            .body(Body::empty())
+            .unwrap();
+        req2.extensions_mut().insert(ConnectInfo("10.1.0.10:4321".parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(FuseRContext::new(req2).client_ip(), "103.244.205.130");
+
+        // Public X-Real-IP still wins immediately over X-Forwarded-For
+        let mut req3 = Request::builder()
+            .uri("/oauth/google/callback")
+            .header("x-real-ip", "203.0.113.44")
+            .header("x-forwarded-for", "1.2.3.4")
+            .body(Body::empty())
+            .unwrap();
+        req3.extensions_mut().insert(ConnectInfo("172.18.0.1:4321".parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(FuseRContext::new(req3).client_ip(), "203.0.113.44");
+
+        // Pure internal LAN/VPN client with no public IP falls back to X-Real-IP
+        let mut req4 = Request::builder()
+            .uri("/oauth/google/callback")
+            .header("x-real-ip", "10.50.0.5")
+            .header("x-forwarded-for", "10.50.0.5")
+            .body(Body::empty())
+            .unwrap();
+        req4.extensions_mut().insert(ConnectInfo("172.18.0.1:4321".parse::<std::net::SocketAddr>().unwrap()));
+        assert_eq!(FuseRContext::new(req4).client_ip(), "10.50.0.5");
+
         set_trusted_proxies(vec![]);
     }
 }
